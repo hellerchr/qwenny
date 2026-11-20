@@ -11,6 +11,7 @@ mod decide;
 mod download;
 mod draft_vocab;
 mod engine;
+mod hostmem;
 mod hub;
 mod lora;
 #[cfg(has_mlx)]
@@ -32,6 +33,8 @@ use std::path::{Path, PathBuf};
 static SPEC_STATS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// --cache-mem: GiB of device memory the slots' caches take at most
 static CACHE_MEM_GIB: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+/// --host-cache: GiB of pinned host memory for parked sessions (0: pageable, as allocated)
+static HOST_CACHE_GIB: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
 
 /// A command's `run` on CUDA builds; elsewhere an error, the command having no other backend yet
 macro_rules! cuda {
@@ -55,6 +58,13 @@ const BF16: Opt = switch("bf16", "16-bit weights instead of int8 (pre-quantized 
 const BACKEND: Opt = opt("backend", "cuda|mlx", "", "default: CUDA when built in, else MLX");
 const CACHE_MEM: Opt =
     opt("cache-mem", "<GiB>", "", "device memory the slots' caches take at most (default: all that is free)");
+const HOST_CACHE: Opt = opt(
+    "host-cache",
+    "<GiB>",
+    "",
+    "pinned host memory for parked sessions, taken at the start (default: available memory less 3 GiB, leaving the \
+     system 5 GiB; 0: pageable memory per park)",
+);
 const ADAPTER: Opt = opt(
     "adapter",
     "[<name>=]<dir>[,<dir>...]",
@@ -125,6 +135,27 @@ static APP: App = App {
                     ),
                     opt("db", "<file>", "", "the password and API keys (default: ~/.local/share/qwenny/qwenny.db)"),
                     switch("stats", "log tokens per step and acceptance per draft position for each request"),
+                    HOST_CACHE,
+                    opt(
+                        "headroom",
+                        "<tokens>",
+                        "",
+                        "device memory kept free for new requests, as a session of this many tokens: idle sessions \
+                         move to the host below it (default: 16384, or a tenth of the caches' memory if more; 0: off)",
+                    ),
+                    opt("idle-park", "<secs>", "300", "a session not continued this long moves to host memory"),
+                    opt(
+                        "idle-drop",
+                        "<secs>",
+                        "14400",
+                        "a session not continued this long is dropped from host memory",
+                    ),
+                    opt(
+                        "pin-mem",
+                        "<GiB>",
+                        "1",
+                        "device memory the prefixes pinned by requests (\"pin_prefix\": true) may hold together",
+                    ),
                 ],
             ],
             run: serve,
@@ -417,8 +448,24 @@ static APP: App = App {
             summary: "slots swapped to host memory and back continue identically",
             about: "",
             args: &[],
-            opts: &[GPU, &[opt("len", "<tokens>", "131072", "the swapped sessions' length")]],
+            opts: &[GPU, &[opt("len", "<tokens>", "131072", "the swapped sessions' length"), HOST_CACHE]],
             run: |o| checks::swapcheck(o, &o.model_str()?),
+        },
+        Command {
+            name: "parkbench",
+            group: Group::Check,
+            summary: "GB/s of a session parked in host memory and loaded back, pageable and pinned",
+            about: "",
+            args: &[],
+            opts: &[
+                GPU,
+                &[
+                    opt("len", "<tokens>", "60000", "the session's length"),
+                    opt("runs", "<n>", "3", "round trips per kind of memory"),
+                    opt("host-cache", "<GiB>", "", "the pinned pool (default: room for two images; 0: pageable only)"),
+                ],
+            ],
+            run: |o| checks::parkbench(o, &o.model_str()?),
         },
         Command {
             name: "traincheck",
@@ -541,6 +588,10 @@ fn main() -> Result<()> {
         ensure!(gib > 0.0, "--cache-mem=<GiB of device memory>, e.g. 4");
         CACHE_MEM_GIB.set(gib).ok();
     }
+    if let Some(gib) = o.opt::<f64>("host-cache")? {
+        ensure!(gib >= 0.0, "--host-cache=<GiB of pinned host memory>, e.g. 8 (0: none)");
+        HOST_CACHE_GIB.set(gib).ok();
+    }
     // MLX would run f32 matrix products in TF32 (10-bit mantissas): off, they stay f32
     #[cfg(has_mlx)]
     // SAFETY: startup, before any thread
@@ -588,6 +639,17 @@ fn serve(o: &Opts) -> Result<()> {
         })
         .collect::<Result<Vec<_>>>()?
         .concat();
+    let life = (
+        o.opt("headroom")?,
+        Some(o.get::<f64>("idle-park")?),
+        Some(o.get::<f64>("idle-drop")?),
+        Some(o.get("pin-mem")?),
+    );
+    ensure!(
+        life.1.unwrap() >= 0.0 && life.2.unwrap() >= 0.0 && life.3.unwrap() >= 0.0,
+        "--idle-park, --idle-drop, --pin-mem: not negative"
+    );
+    sessions::LIFE.set(life).ok();
     let so = server::ServeOpts {
         host: o.get("host")?,
         port: o.get("port")?,

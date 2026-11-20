@@ -10,6 +10,7 @@ use super::{CONV_K, Ctx, Dims, LK_HEADS, LKD, LVD};
 use crate::checkpoint::Checkpoint;
 use crate::cuda::core::{SPEC_TOK, cfg};
 use crate::cuda::vmm::{Pool, Region};
+use crate::hostmem::HostBuf;
 use anyhow::{Result, ensure};
 use cudarc::driver::{CudaFunction, CudaModule, CudaSlice, CudaStream, PushKernelArg};
 use std::sync::Arc;
@@ -184,41 +185,47 @@ impl DeltaNet {
         (self.parts.0 + (CONV_K - 1) * self.parts.2 / CR) * 4
     }
 
-    /// Append slot `slot`'s state after its last step (mapped) to `out`: the end state buffer and the conv ring's
-    /// last positions; the position it is at
-    pub fn save(&self, s: &Arc<CudaStream>, slot: usize, out: &mut Vec<u8>) -> Result<i32> {
+    /// Queue slot `slot`'s state after its last step (mapped) into bytes [off, off + saved_bytes) of `out` on the
+    /// stream (the caller synchronizes before it is read): the end state buffer and the conv ring's last positions
+    /// (those before position 0 zeroed); the position it is at
+    pub fn save(&self, s: &Arc<CudaStream>, slot: usize, out: &mut HostBuf, off: usize) -> Result<i32> {
         // (a copy from pages not mapped would end the process in the driver, not fail)
         ensure!(self.mapped[slot], "slot {slot}: no DeltaNet state (its memory is not mapped)");
+        ensure!(off + self.saved_bytes() <= out.len(), "a state of {} bytes", out.len());
         let meta = s.clone_dtoh(&self.meta.slice(slot * META..slot * META + META))?;
-        let (at, n, row) = (out.len(), self.saved_bytes(), self.parts.2 / CR * 4);
-        out.resize(at + n, 0);
+        let row = self.parts.2 / CR * 4;
         let (base, ring) = (slot * self.ss * 4, (2 * self.parts.0 + 2 * self.parts.1) * 4);
-        let (state, rows) = out[at..].split_at_mut(self.parts.0 * 4);
-        self.mem.read(base + meta[2] as usize * self.parts.0 * 4, state)?;
-        for (j, r) in rows.chunks_exact_mut(row).enumerate() {
-            let q = meta[0] - (CONV_K as i32 - 1) + j as i32;
-            if q >= 0 {
-                self.mem.read(base + ring + (q as usize & (CR - 1)) * row, r)?;
+        self.mem.read_into(base + meta[2] as usize * self.parts.0 * 4, out, off, self.parts.0 * 4)?;
+        for j in 0..CONV_K - 1 {
+            let (q, at) = (meta[0] - (CONV_K as i32 - 1) + j as i32, off + self.parts.0 * 4 + j * row);
+            match q >= 0 {
+                true => self.mem.read_into(base + ring + (q as usize & (CR - 1)) * row, out, at, row)?,
+                false => out.zero(at, row),
             }
         }
         Ok(meta[0])
     }
 
-    /// Set slot `slot` (mapped) to a state from save at position `pos`: the next step continues there
-    pub fn load(&mut self, s: &Arc<CudaStream>, slot: usize, data: &[u8], pos: i32) -> Result<()> {
+    /// Queue a state from save at position `pos`, bytes [off, off + saved_bytes) of `data`, into slot `slot`
+    /// (mapped) on the stream (the caller synchronizes before `data` changes): the next step continues there
+    pub fn load(&mut self, s: &Arc<CudaStream>, slot: usize, data: &HostBuf, off: usize, pos: i32) -> Result<()> {
         ensure!(
-            data.len() == self.saved_bytes(),
+            data.len() >= off + self.saved_bytes(),
             "a DeltaNet state of {} bytes, not {}",
-            data.len(),
+            data.len() - off.min(data.len()),
             self.saved_bytes()
         );
         let (base, ring, row) = (slot * self.ss * 4, (2 * self.parts.0 + 2 * self.parts.1) * 4, self.parts.2 / CR * 4);
-        let (state, rows) = data.split_at(self.parts.0 * 4);
-        self.mem.write(base, state)?;
-        for (j, r) in rows.chunks_exact(row).enumerate() {
+        self.mem.write_out(base, data, off, self.parts.0 * 4)?;
+        for j in 0..CONV_K - 1 {
             let q = pos - (CONV_K as i32 - 1) + j as i32;
             if q >= 0 {
-                self.mem.write(base + ring + (q as usize & (CR - 1)) * row, r)?;
+                self.mem.write_out(
+                    base + ring + (q as usize & (CR - 1)) * row,
+                    data,
+                    off + self.parts.0 * 4 + j * row,
+                    row,
+                )?;
             }
         }
         s.memcpy_htod(&[pos, pos, 0, 0], &mut self.meta.slice_mut(slot * META..slot * META + META))?;

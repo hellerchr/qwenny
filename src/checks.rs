@@ -958,13 +958,13 @@ pub fn swapcheck(opts: &Opts, dir: &str) -> Result<()> {
     }
     let mut st = sessions::Store::new(&*m, None)?;
     feed(m.as_mut(), &a, 0, len, 0)?;
-    st.put(0, held(&a));
+    st.put(0, held(&a), None);
     feed(m.as_mut(), &b, 0, len, 1)?;
-    st.put(1, held(&b));
+    st.put(1, held(&b), None);
     // a to the host, c in its slot: then the device holds b and c, and not a third
     ensure!(st.park_one(&mut m, None, true)? == Some(0), "a not moved to the host");
     feed(m.as_mut(), &c, 0, len, 0)?;
-    st.put(0, held(&c));
+    st.put(0, held(&c), None);
     let mut free = vec![2];
     let mut all = true;
     for (name, ids, r) in [("a", &a, &refs[0]), ("b", &b, &refs[1])] {
@@ -985,6 +985,73 @@ pub fn swapcheck(opts: &Opts, dir: &str) -> Result<()> {
     Ok(())
 }
 
+/// How fast a session parks and comes back (sessions::save_image, load_image): slot 0 reads `--len` tokens, then is
+/// saved to the host and loaded into slot 1 `--runs` times, in pageable memory (each image allocated anew, the path
+/// without a pinned cache) and in a pinned pool (`--host-cache` GiB, default: room for two images); GB/s of the image
+/// each way. The first pinned round trip is saved again from slot 1 and must hold the same bytes, or it fails.
+pub fn parkbench(opts: &Opts, dir: &str) -> Result<()> {
+    let (len, runs): (usize, usize) = (opts.get("len")?, opts.get("runs")?);
+    ensure!(len > 0 && runs > 0, "--len and --runs: at least 1");
+    let mut m = opts.load_at(dir, (len + 1).next_multiple_of(1024), 2)?;
+    ensure!(m.can_save(), "parkbench: this backend cannot save slots");
+    let ids: Vec<u32> = (0..len).map(|i| 1000 + ((i * 7919) % 20000) as u32).collect();
+    let t = Instant::now();
+    for c in (0..len).step_by(m.max_tok()) {
+        let step = toks(&ids, c, (c + m.max_tok()).min(len), 0);
+        m.run(&step, &[step.len() - 1])?;
+    }
+    m.sync()?;
+    let bytes = m.image_bytes(len);
+    let gb = bytes as f64 / 1e9;
+    println!("{len} tokens read in {:.1} s; an image of {gb:.2} GB", t.elapsed().as_secs_f64());
+    let pool_bytes = match crate::HOST_CACHE_GIB.get() {
+        Some(&g) => (g * 1073741824.0) as usize,
+        None => (2 * bytes).next_multiple_of(1 << 30),
+    };
+    let t = Instant::now();
+    let pool = match pool_bytes {
+        0 => None,
+        n => Some(m.pin_host(n).context("pinning the host memory")?),
+    };
+    if pool.is_some() {
+        println!("{:.1} GiB pinned in {:.2} s", pool_bytes as f64 / 1073741824.0, t.elapsed().as_secs_f64());
+    }
+    let mut all = true;
+    for (name, p) in [("pageable", None), ("pinned", pool)] {
+        if name == "pinned" && p.is_none() {
+            continue;
+        }
+        crate::hostmem::install(p);
+        let (mut save, mut load) = (Vec::new(), Vec::new());
+        for r in 0..runs {
+            let t = Instant::now();
+            let img = sessions::save_image(&mut m, 0, len, None)?;
+            save.push(t.elapsed().as_secs_f64());
+            let t = Instant::now();
+            ensure!(sessions::load_image(&mut m, 1, &img)?, "no device memory to load slot 1");
+            load.push(t.elapsed().as_secs_f64());
+            if r == 0 {
+                let back = sessions::save_image(&mut m, 1, len, None)?;
+                let same = back.same(&img);
+                all &= same;
+                println!("{name}: slot 1 saved again holds {} bytes", if same { "the same" } else { "OTHER" });
+            }
+            m.release(1)?;
+        }
+        let rate =
+            |v: &[f64]| (gb / v.iter().cloned().fold(f64::MAX, f64::min), gb * v.len() as f64 / v.iter().sum::<f64>());
+        let ((sb, sm), (lb, lm)) = (rate(&save), rate(&load));
+        println!(
+            "{name}: to the host {sm:.2} GB/s (best {sb:.2}), to the device {lm:.2} GB/s (best {lb:.2}); {runs} runs, \
+             first {:.2} s / {:.2} s",
+            save[0], load[0]
+        );
+    }
+    crate::hostmem::install(None);
+    ensure!(all, "parkbench: MISMATCH, an image saved again after a round trip holds other bytes");
+    Ok(())
+}
+
 /// A slot saved and put into another slot continues as if it had never left: slot 0 runs a prompt in chunks of 64
 /// and then decodes; slot 1 runs its first half, is saved, then overwritten by another sequence, and the image goes
 /// into slot 2, which runs the rest and half the decode; saved again, slot 1 decodes the rest. The logits after the
@@ -1001,8 +1068,11 @@ pub fn cachecheck(opts: &Opts, dir: &str) -> Result<()> {
         Ok(out)
     };
     let mut all = true;
+    // images in a pinned pool (the server's host cache) and in pageable memory, by turns
+    let pool = m.pin_host(2 << 30).map_err(|e| println!("no pinned host memory ({e:#}): pageable only")).ok();
     // 20,000: the second image reuses the first's whole chunk of 8,192 positions (sessions::CHUNK)
-    for len in [1500usize, 4000, 20000] {
+    for (k, len) in [1500usize, 4000, 20000].into_iter().enumerate() {
+        crate::hostmem::install(pool.clone().filter(|_| k % 2 == 0));
         let ids: Vec<u32> = (0..len).map(|i| 1000 + ((i * 7919) % 20000) as u32).collect();
         let cut = len / 2 / 64 * 64;
         let la = feed(m.as_mut(), &ids, 0, len, 0)?;
@@ -1035,11 +1105,13 @@ pub fn cachecheck(opts: &Opts, dir: &str) -> Result<()> {
         all &= maxd == 0.0 && same == ta.len();
         println!(
             "context {len}, saved at {cut}: max |logit diff| {maxd} over {v} logits; decoded tokens identical at \
-                  {same}/{}; image {:.1} MB, save {save_ms:.0} ms, load {load_ms:.0} ms",
+                  {same}/{}; image {:.1} MB ({}), save {save_ms:.0} ms, load {load_ms:.0} ms",
             ta.len(),
-            img2.bytes() as f64 / 1e6
+            img2.bytes() as f64 / 1e6,
+            if crate::hostmem::pool().is_some() { "pinned" } else { "pageable" }
         );
     }
+    crate::hostmem::install(None);
     ensure!(all, "cachecheck: MISMATCH, the slots do not continue identically after save and load");
     println!("slots continue identically after save and load");
     Ok(())

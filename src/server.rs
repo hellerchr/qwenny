@@ -7,6 +7,7 @@ use crate::auth::{self, Auth};
 use crate::chat::{Chat, OutputParser, Piece, ToolCall, split_stray_think};
 use crate::download;
 use crate::engine::{DraftSampling, Engine, Tok};
+use crate::hostmem::HostBuf;
 use crate::sample::{self, Params, Rng};
 use crate::sessions::{self, Held, Image, SNAP_FROM, Store};
 use anyhow::{Context, Result, bail, ensure};
@@ -39,6 +40,8 @@ pub struct Job {
     pub decide: Option<Vec<u32>>,
     /// run with the LoRA adapter (App::model), else the base model
     pub adapter: bool,
+    /// pin the conversation's prefix on the device for others that share it (`"pin_prefix": true`; Store::put)
+    pub pin: bool,
     /// what a request that restarts has already generated and sent; `prompt` then holds it too
     pub progress: Option<Box<Progress>>,
     pub tx: UnboundedSender<Msg>,
@@ -102,7 +105,7 @@ struct Seq {
     dirty: bool,
     /// saved recurrent states (sessions::Held::snaps), and where the next one is saved (the start of the prompt's
     /// last turn: the reply's header, which the next turn renders differently, e.g. without an empty think block)
-    snaps: Vec<(usize, Vec<u8>)>,
+    snaps: Vec<(usize, HostBuf)>,
     snap_at: Vec<usize>,
     /// admission order (the newest request gives way when device memory runs out)
     born: u64,
@@ -324,11 +327,26 @@ fn engine(
         held: VecDeque::new(),
         born: 0,
     };
+    // the idle server's clock: it wakes up for the cache's background work (Store::tidy)
+    let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().expect("a timer");
     loop {
         if e.active.is_empty() && e.waiting.is_empty() && e.parked.is_empty() && e.held.is_empty() {
-            match rx.blocking_recv() {
-                Some(j) => e.waiting.push_back(j),
-                None => return,
+            // background work a unit at a time while nothing arrives, else wait (a second at most while idle
+            // sessions may come due)
+            let got = match e.tidy() {
+                true => rx.try_recv().ok().map(Some),
+                false if e.store.as_ref().is_some_and(Store::has_idle) => {
+                    rt.block_on(async { tokio::time::timeout(IDLE_TICK, rx.recv()).await }).ok()
+                }
+                false => Some(rx.blocking_recv()),
+            };
+            match got {
+                Some(Some(j)) => e.waiting.push_back(j),
+                Some(None) => return,
+                None => {}
+            }
+            if e.waiting.is_empty() {
+                continue;
             }
         }
         while let Ok(j) = rx.try_recv() {
@@ -348,10 +366,37 @@ fn engine(
             }
             Err(err) => e.step_failed(&step, err),
         }
+        // one unit of the cache's background work between steps (a chunk's copy at most)
+        let t = std::time::Instant::now();
+        if e.tidy() && t.elapsed() > BUSY_TIDY_LOG {
+            eprintln!("cache: background work held the running requests {:.3} s", t.elapsed().as_secs_f64());
+        }
     }
 }
 
+/// How often the idle server looks at the cache's timers (Store::tidy)
+const IDLE_TICK: std::time::Duration = std::time::Duration::from_secs(1);
+/// A unit of background work between steps longer than this is logged (target: a chunk's copy, ~0.05 s on the 3090)
+const BUSY_TIDY_LOG: std::time::Duration = std::time::Duration::from_millis(100);
+
 impl Sched {
+    /// One unit of the cache's background work (Store::tidy); whether it did any
+    fn tidy(&mut self) -> bool {
+        let Some(st) = &mut self.store else { return false };
+        match st.tidy(&mut self.m, std::time::Instant::now()) {
+            Ok(sessions::Tidied::Nothing) => false,
+            Ok(sessions::Tidied::Worked) => true,
+            Ok(sessions::Tidied::Freed(slot)) => {
+                self.free.push(slot);
+                true
+            }
+            Err(err) => {
+                eprintln!("cache: background work: {err:#}");
+                false
+            }
+        }
+    }
+
     /// Whether a request may start (or one that gave way resume) next to the running ones: the device has room for it
     fn room(&self, need: usize) -> bool {
         self.m.cache_room().is_none_or(|r| r >= need + ROOM_MARGIN)
@@ -464,7 +509,7 @@ impl Sched {
     }
 
     /// `job` runs in `slot`, which holds its first `at` tokens
-    fn start(&mut self, mut job: Job, slot: u32, at: usize, snaps: Vec<(usize, Vec<u8>)>) {
+    fn start(&mut self, mut job: Job, slot: u32, at: usize, snaps: Vec<(usize, HostBuf)>) {
         let history = job.prompt.clone();
         self.born += 1;
         // states saved while the prompt is read: where its first message ends (other conversations with the same
@@ -758,6 +803,9 @@ impl Sched {
                 (s.valid, s.dirty) = (p0 + n, false);
                 if s.snap_at.first() == Some(&s.fed) {
                     s.snap_at.remove(0);
+                    if let Some(st) = self.store.as_mut() {
+                        st.room_for_state(self.m.image_bytes(0));
+                    }
                     match self.m.save_state(s.slot) {
                         Ok(st) => s.snaps.push((s.fed, st)),
                         Err(e) => eprintln!("cache: {e}"),
@@ -853,10 +901,10 @@ impl Sched {
             match &mut self.store {
                 Some(st) if s.job.decide.is_none() && s.valid > 0 => {
                     let snaps = s.snaps.into_iter().filter(|p| p.0 <= s.valid).collect();
-                    st.put(
-                        s.slot,
-                        Held { tokens: s.history[..s.valid].to_vec(), adapter: s.job.adapter, dirty: s.dirty, snaps },
-                    );
+                    let pin = s.job.pin.then(|| self.m.slot_bytes(s.valid));
+                    let held =
+                        Held { tokens: s.history[..s.valid].to_vec(), adapter: s.job.adapter, dirty: s.dirty, snaps };
+                    st.put(s.slot, held, pin);
                 }
                 _ => {
                     if let Err(e) = self.m.release(s.slot) {
@@ -1065,6 +1113,7 @@ fn prepare(app: &App, body: &Json) -> Result<Prepared> {
             ignore_eos: body.get("ignore_eos").and_then(Json::as_bool).unwrap_or(false),
             decide: None,
             adapter,
+            pin: body.get("pin_prefix").and_then(Json::as_bool).unwrap_or(false),
             tx,
         },
         model,

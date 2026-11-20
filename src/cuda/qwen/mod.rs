@@ -13,6 +13,7 @@ use super::core::{self, Epi, Gemm, Graphs, MAX_OUT, MAX_TOK, Mat, SPEC_TOK, Step
 use crate::checkpoint::Checkpoint;
 use crate::cuda::vmm::{HostMapped, Pool};
 use crate::engine::{DraftSampling, Engine, Tok};
+use crate::hostmem::HostBuf;
 use crate::lora::Adapter;
 use anyhow::{Context, Result, bail, ensure};
 use attn::Attn;
@@ -990,45 +991,50 @@ impl Engine for Model {
         Some(self.x.pool.available() * self.x.pool.page())
     }
 
-    fn save_state(&mut self, slot: u32) -> Result<Vec<u8>> {
+    fn save_state(&mut self, slot: u32) -> Result<HostBuf> {
         let (s, slot) = (self.x.s.clone(), slot as usize);
         s.synchronize()?;
-        let mut data = crate::sessions::host_buf(self.image_bytes(0));
-        data.clear();
-        let mut at = None;
+        let mut data = HostBuf::alloc(self.image_bytes(0))?;
+        let (mut at, mut off) = (None, 0);
         for mx in self.all_mixers() {
             if let Mixer::Delta(d) = mx {
-                let p = d.save(&s, slot, &mut data)?;
+                let p = d.save(&s, slot, &mut data, off)?;
                 ensure!(at.is_none_or(|a| a == p), "slot {slot}: DeltaNet layers at {at:?} and {p}");
                 at = Some(p);
+                off += d.saved_bytes();
             }
         }
-        for w in self.x.st.seen(&s, slot)? {
-            data.extend_from_slice(&w.to_le_bytes());
-        }
+        let seen: Vec<u8> = self.x.st.seen(&s, slot)?.iter().flat_map(|w| w.to_le_bytes()).collect();
+        ensure!(off + seen.len() == data.len(), "a state of {} bytes, not {}", off + seen.len(), data.len());
+        data.write(off, &seen);
+        s.synchronize()?;
         Ok(data)
     }
 
-    fn load_state(&mut self, slot: u32, data: &[u8], pos: usize) -> Result<bool> {
+    fn load_state(&mut self, slot: u32, data: &HostBuf, pos: usize) -> Result<bool> {
         let (s, slot) = (self.x.s.clone(), slot as usize);
-        let mut o = data;
+        let mut o = 0;
         for mx in self.all_mixers() {
             if let Mixer::Delta(d) = mx {
                 let n = d.saved_bytes();
-                ensure!(o.len() >= n, "slot {slot}: a state of {} bytes", data.len());
+                ensure!(data.len() >= o + n, "slot {slot}: a state of {} bytes", data.len());
                 if !d.map(slot)? {
+                    s.synchronize()?;
                     return Ok(false);
                 }
-                d.load(&s, slot, &o[..n], pos as i32)?;
-                o = &o[n..];
+                d.load(&s, slot, data, o, pos as i32)?;
+                o += n;
             }
         }
-        let words: Vec<u32> = o.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
+        let rest = data.read(o, data.len() - o);
+        let words: Vec<u32> = rest.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
         self.x.st.set_seen(&s, slot, &words)?;
+        // the copies landed before `data` may change or go
+        s.synchronize()?;
         Ok(true)
     }
 
-    fn save_kv(&mut self, slot: u32, from: usize, to: usize) -> Result<Vec<u8>> {
+    fn save_kv(&mut self, slot: u32, from: usize, to: usize) -> Result<HostBuf> {
         self.x.s.synchronize()?;
         let attn: Vec<&Attn> = self
             .all_layers()
@@ -1037,27 +1043,38 @@ impl Engine for Model {
                 Mixer::Delta(_) => None,
             })
             .collect();
-        // one allocation (no copy as it would grow), each layer's part copied into it
+        // each layer's part queued into one buffer, then waited for once
         let n = attn.first().map_or(0, |a| a.saved_bytes(from, to));
-        let mut data = crate::sessions::host_buf(attn.len() * n);
-        for (a, out) in attn.iter().zip(data.chunks_exact_mut(n.max(1))) {
-            a.save(slot as usize, from, to, out)?;
+        let mut data = HostBuf::alloc(attn.len() * n)?;
+        for (i, a) in attn.iter().enumerate() {
+            a.save(slot as usize, from, to, &mut data, i * n)?;
         }
+        self.x.s.synchronize()?;
         Ok(data)
     }
 
-    fn load_kv(&mut self, slot: u32, from: usize, to: usize, data: &[u8]) -> Result<bool> {
-        let mut o = data;
+    fn load_kv(&mut self, slot: u32, from: usize, to: usize, data: &HostBuf) -> Result<bool> {
+        let mut o = 0;
+        let mut ok = true;
         for mx in self.all_mixers() {
             if let Mixer::Attn(a) = mx {
-                match a.load(slot as usize, from, to, o)? {
-                    Some(n) => o = &o[n..],
-                    None => return Ok(false),
+                match a.load(slot as usize, from, to, data, o)? {
+                    Some(n) => o += n,
+                    None => {
+                        ok = false;
+                        break;
+                    }
                 }
             }
         }
-        ensure!(o.is_empty(), "a KV cache of {} bytes too many", o.len());
-        Ok(true)
+        // the copies queued landed before `data` may change or go
+        self.x.s.synchronize()?;
+        ensure!(!ok || o == data.len(), "a KV cache of {} bytes too many", data.len() - o);
+        Ok(ok)
+    }
+
+    fn pin_host(&self, bytes: usize) -> Result<Arc<crate::hostmem::Pool>> {
+        crate::cuda::vmm::pinned_pool(&self.x.s, bytes)
     }
 
     fn image_bytes(&self, len: usize) -> usize {

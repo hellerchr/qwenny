@@ -304,7 +304,8 @@ fn send(
     let (tx, rx) = unbounded_channel();
     let params =
         Params { temperature: 0.0, top_p: 1.0, top_k: 1, repetition_penalty: 1.0, presence_penalty: 0.0, seed: 1 };
-    let job = Job { prompt, params, max_tokens, stop, progress: None, ignore_eos: false, decide, adapter, tx };
+    let job =
+        Job { prompt, params, max_tokens, stop, progress: None, ignore_eos: false, decide, adapter, pin: false, tx };
     app.jobs.send(job).map_err(|_| "engine stopped".to_string())?;
     Ok(rx)
 }

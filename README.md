@@ -108,17 +108,43 @@ parent's for `qwenny train`'s `runs/<data>-N/adapter`).
 what is free after loading, less 512 MiB for CUDA graphs and the driver (MLX: see above; a GPU shared with other work:
 set it).
 
+Idle sessions and host memory (CUDA):
+
+- `--host-cache=<GiB>`: page-locked host memory for parked sessions, taken once at the start (default: available
+  memory less 3 GiB, leaving the system at least 5 GiB, since pinned memory is never swapped or reclaimed; the log
+  says how much). Copies between the GPU and it run at the bus's speed with nothing allocated per park; `0`, or an
+  allocation that fails, keeps the old path (pageable memory allocated per park, a budget of available memory less
+  3 GiB).
+- `--headroom=<tokens>`: device memory kept free, as one session of that many tokens (KV and recurrent state).
+  Whenever less is free, idle sessions move to the host in the background, least recently used first, a chunk at a
+  time between steps (a running request waits one chunk's copy at most, ~0.05 s on the 3090), so a new request or a
+  prefix copy starts without moving anything first; the most recently used idle session only copies its whole chunks
+  ahead (a lone client's next turn finds it on the GPU). Default: 16,384 tokens or a tenth of the caches' memory,
+  whichever is more (~0.9 GiB on the 3090); `0`: off (sessions move only when a request needs the room).
+- `--idle-park=<secs>` (default 300): a session not continued this long moves to the host. Agents pause minutes for
+  builds and tests and should resume on the GPU; this only clears abandoned sessions.
+- `--idle-drop=<secs>` (default 14400, 4 h): a session on the host not continued this long is dropped (the host's LRU
+  limit applies besides).
+- `--pin-mem=<GiB>` (default 1): device memory the pinned prefixes may hold together (below); beyond it the least
+  recently used one becomes an ordinary session. A voice assistant's prefix of ~1.9k tokens takes ~0.23 GB.
+- `qwenny parkbench --len=<tokens>` measures a park and a restore in GB/s, pageable and pinned.
+
 **API**: `POST /v1/chat/completions` (streaming or not), `GET /v1/models`, `GET /health`. Request fields: `model`,
 `messages`,
 `tools`, `chat_template_kwargs`, `enable_thinking`, `reasoning_effort` (or `reasoning.effort`), `max_tokens`,
 `temperature`, `top_p`, `top_k` (0: the whole vocabulary), `repetition_penalty`, `presence_penalty`, `seed`, `stop`, `stream`,
-`stream_options.include_usage`, `ignore_eos`.
+`stream_options.include_usage`, `ignore_eos`, `pin_prefix`.
 
 - `model`: with an adapter loaded, its name runs the request (chat or decision) with the adapter and `--name` (or no
   `model`) without it; any other name is an error. `/v1/models` lists both. Without an adapter the field is ignored.
 - Thinking follows the model's chat template (on unless `enable_thinking` is false). `reasoning_effort`: `none` and
   `minimal` turn it off, `high` maps to the template's `xhigh`. The thinking is returned in `reasoning_content`.
 - Tool calls use Qwen's XML format; parameter values are typed by the request's tool schema.
+- `pin_prefix: true` pins the conversation's shared prefix (the system prompt and tools, up to where its first message
+  ends, if that is 1,024 tokens or more) on the GPU when the request ends: it is never moved to the host or dropped (`--pin-mem` caps them), and a new
+  conversation that starts the same way copies it on the device instead of reading it (an interactive client such as
+  a voice assistant). One session per prefix is pinned; the same conversation's next turn takes it over and pins it
+  again when it ends.
 - Defaults when a request leaves them out (from the model card): thinking on: temperature 1.0, top_p 0.95, top_k 20;
   thinking off: 0.7, 0.8, 20; presence_penalty 1.5 in both.
 - Sessions: a finished request's state stays cached; the next turn continues from there instead of reading the

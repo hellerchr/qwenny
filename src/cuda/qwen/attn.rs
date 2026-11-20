@@ -7,6 +7,7 @@ use super::{Ctx, Dims, HD, NKV, ROT};
 use crate::checkpoint::Checkpoint;
 use crate::cuda::core::{MAX_TOK, Segments, Step, cfg};
 use crate::cuda::vmm::{Pool, Region};
+use crate::hostmem::HostBuf;
 use anyhow::{Result, ensure};
 use cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES;
 use cudarc::driver::{CudaFunction, CudaModule, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
@@ -199,39 +200,39 @@ impl Attn {
         self.layout(0, from, to).map(|part| part.2).sum()
     }
 
-    /// Slot `slot`'s cache for positions [from, to) (mapped) into `out` (saved_bytes long)
-    pub fn save(&self, slot: usize, from: usize, to: usize, out: &mut [u8]) -> Result<()> {
+    /// Queue slot `slot`'s cache for positions [from, to) (mapped) into bytes [off, off + saved_bytes) of `out` on the
+    /// stream (the caller synchronizes before `out` is read or dropped)
+    pub fn save(&self, slot: usize, from: usize, to: usize, out: &mut HostBuf, off: usize) -> Result<()> {
         ensure!(
             from.is_multiple_of(16) && from <= to && to <= self.mapped[slot],
             "slot {slot}: positions {from}..{to} of {}",
             self.mapped[slot]
         );
-        ensure!(out.len() == self.saved_bytes(from, to), "{} bytes for positions {from}..{to}", out.len());
-        let mut o = out;
+        ensure!(off + self.saved_bytes(from, to) <= out.len(), "{} bytes for positions {from}..{to}", out.len());
+        let mut o = off;
         for (region, at, n) in self.layout(slot, from, to) {
-            let (part, rest) = o.split_at_mut(n);
-            region.read(at, part)?;
-            o = rest;
+            region.read_into(at, out, o, n)?;
+            o += n;
         }
         Ok(())
     }
 
-    /// Put a cache from save for positions [from, to) into slot `slot`; the bytes it took; None when the pages ran out
-    pub fn load(&mut self, slot: usize, from: usize, to: usize, data: &[u8]) -> Result<Option<usize>> {
+    /// Queue a cache from save for positions [from, to), bytes [off, ..) of `data`, into slot `slot` on the stream
+    /// (the caller synchronizes before `data` changes or is dropped); the bytes it took; None when the pages ran out
+    pub fn load(&mut self, slot: usize, from: usize, to: usize, data: &HostBuf, off: usize) -> Result<Option<usize>> {
         let nb = self.saved_bytes(from, to);
         ensure!(
-            from.is_multiple_of(16) && data.len() >= nb,
+            from.is_multiple_of(16) && data.len() >= off + nb,
             "a cache of {} bytes for positions {from}..{to}, not {nb}",
-            data.len()
+            data.len() - off.min(data.len())
         );
         if !self.map(slot, to)? {
             return Ok(None);
         }
-        let mut o = &data[..nb];
+        let mut o = off;
         for (region, at, n) in self.layout(slot, from, to) {
-            let (part, rest) = o.split_at(n);
-            region.write(at, part)?;
-            o = rest;
+            region.write_out(at, data, o, n)?;
+            o += n;
         }
         Ok(Some(nb))
     }

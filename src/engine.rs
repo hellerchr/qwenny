@@ -1,5 +1,6 @@
 //! What the server and the checks ask of the model (`Engine`, implemented by `cuda::qwen::Model` and the server's test
 //! doubles), and which models it runs.
+use crate::hostmem::{HostBuf, Pool as HostPool};
 use crate::lora::Adapter;
 use anyhow::{Context, Result, bail, ensure};
 use std::{path::Path, sync::OnceLock};
@@ -194,24 +195,30 @@ pub trait Engine {
 
     /// The recurrent state of slot `slot` after its last step and the tokens seen (not the KV cache): with the KV of
     /// the positions before, enough to continue the slot from there later (load_state)
-    fn save_state(&mut self, _slot: u32) -> Result<Vec<u8>> {
+    fn save_state(&mut self, _slot: u32) -> Result<HostBuf> {
         anyhow::bail!("this engine cannot save slots")
     }
 
     /// Set slot `slot` to a state from save_state taken at position `pos` (its KV cache before `pos` there): its next
     /// step continues at `pos`; false when the device memory ran out
-    fn load_state(&mut self, _slot: u32, _data: &[u8], _pos: usize) -> Result<bool> {
+    fn load_state(&mut self, _slot: u32, _data: &HostBuf, _pos: usize) -> Result<bool> {
         anyhow::bail!("this engine cannot save slots")
     }
 
     /// Slot `slot`'s KV cache of positions [from, to) (`from` a multiple of 16), in the engine's layout
-    fn save_kv(&mut self, _slot: u32, _from: usize, _to: usize) -> Result<Vec<u8>> {
+    fn save_kv(&mut self, _slot: u32, _from: usize, _to: usize) -> Result<HostBuf> {
         anyhow::bail!("this engine cannot save slots")
     }
 
     /// Put a KV cache from save_kv into slot `slot` at positions [from, to); false when the device memory ran out
-    fn load_kv(&mut self, _slot: u32, _from: usize, _to: usize, _data: &[u8]) -> Result<bool> {
+    fn load_kv(&mut self, _slot: u32, _from: usize, _to: usize, _data: &HostBuf) -> Result<bool> {
         anyhow::bail!("this engine cannot save slots")
+    }
+
+    /// `bytes` of page-locked host memory for the session cache's images (hostmem::Pool), copied to and from at the
+    /// bus's speed; an error when the backend has none or the system cannot give them
+    fn pin_host(&self, _bytes: usize) -> Result<std::sync::Arc<HostPool>> {
+        anyhow::bail!("no pinned host memory on this backend")
     }
 
     /// Host bytes an image of a slot at `len` positions takes (sessions::Image: save_kv of [0, len) and save_state)

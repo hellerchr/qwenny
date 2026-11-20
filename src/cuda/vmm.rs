@@ -2,6 +2,7 @@
 //! and maps physical pages into it only where data lives; the pages come from a Pool shared by all regions, within a
 //! budget. Kernels and CUDA graphs see fixed addresses, so a per-slot cache can grow, shrink and move to the host
 //! without any kernel knowing: a slot's part of the KV cache costs memory only for the positions it holds.
+use crate::hostmem::HostBuf;
 use anyhow::{Result, bail, ensure};
 use cudarc::driver::CudaStream;
 use cudarc::driver::sys::{self, CUdeviceptr, CUmemGenericAllocationHandle};
@@ -250,29 +251,75 @@ impl Region {
         Ok(())
     }
 
-    /// Copy bytes [from, from + out.len()) to the host (mapped: the caller maps what it reads)
-    pub fn read(&self, from: usize, out: &mut [u8]) -> Result<()> {
-        ensure!(from + out.len() <= self.size, "read beyond the region");
-        self.s.synchronize()?;
+    /// Queue a copy of bytes [from, from + n) (mapped: the caller maps what it reads) to `dst` on the stream: into
+    /// pinned memory it runs while the host goes on, into pageable memory the call returns once it landed; either way
+    /// `dst` holds it after the stream's next synchronize
+    ///
+    /// # Safety
+    /// `dst` is valid for writes of `n` bytes until the stream is synchronized.
+    pub unsafe fn read_to(&self, from: usize, dst: *mut u8, n: usize) -> Result<()> {
+        ensure!(from + n <= self.size, "read beyond the region");
         check(
-            unsafe { sys::cuMemcpyDtoH_v2(out.as_mut_ptr().cast(), self.base + from as u64, out.len()) },
-            "cuMemcpyDtoH",
+            unsafe { sys::cuMemcpyDtoHAsync_v2(dst.cast(), self.base + from as u64, n, self.s.cu_stream()) },
+            "cuMemcpyDtoHAsync",
         )
     }
 
-    /// Copy `data` to bytes [from, from + data.len()) (mapped)
-    pub fn write(&self, from: usize, data: &[u8]) -> Result<()> {
-        ensure!(from + data.len() <= self.size, "write beyond the region");
-        // on the stream, waited for: a copy from pageable memory may return before it lands, and the stream's next
-        // kernels would not wait for the legacy stream's copy
+    /// Queue a copy of `n` bytes at `src` to bytes [from, from + n) (mapped) on the stream: the stream's next kernels
+    /// see it (the legacy stream's copy they would not wait for)
+    ///
+    /// # Safety
+    /// `src` is valid for reads of `n` bytes and unchanged until the stream is synchronized.
+    pub unsafe fn write_from(&self, from: usize, src: *const u8, n: usize) -> Result<()> {
+        ensure!(from + n <= self.size, "write beyond the region");
         check(
-            unsafe {
-                sys::cuMemcpyHtoDAsync_v2(self.base + from as u64, data.as_ptr().cast(), data.len(), self.s.cu_stream())
-            },
+            unsafe { sys::cuMemcpyHtoDAsync_v2(self.base + from as u64, src.cast(), n, self.s.cu_stream()) },
             "cuMemcpyHtoDAsync",
-        )?;
-        Ok(self.s.synchronize()?)
+        )
     }
+}
+
+impl Region {
+    /// Queue a copy of bytes [at, at + n) (mapped) into bytes [off, off + n) of `out`, part by part (read_to); the
+    /// engine synchronizes the stream before `out` is read or dropped
+    pub fn read_into(&self, at: usize, out: &mut HostBuf, off: usize, n: usize) -> Result<()> {
+        let mut a = at;
+        for (dst, k) in out.parts_mut(off, n) {
+            // SAFETY: the part lies in `out`, kept until the stream is synchronized
+            unsafe { self.read_to(a, dst, k) }?;
+            a += k;
+        }
+        Ok(())
+    }
+
+    /// Queue a copy of bytes [off, off + n) of `data` to bytes [at, at + n) (mapped), part by part (write_from); the
+    /// engine synchronizes the stream before `data` changes or is dropped
+    pub fn write_out(&self, at: usize, data: &HostBuf, off: usize, n: usize) -> Result<()> {
+        let mut a = at;
+        for (src, k) in data.parts(off, n) {
+            // SAFETY: the part lies in `data`, kept unchanged until the stream is synchronized
+            unsafe { self.write_from(a, src, k) }?;
+            a += k;
+        }
+        Ok(())
+    }
+}
+
+/// `bytes` of page-locked host memory as the session cache's pool (crate::hostmem): cuMemHostAlloc, portable (any
+/// context copies at the bus's speed), not mapped into the device (only copies reach it) and not write-combined (the
+/// host reads parts of it: the seen sets)
+pub fn pinned_pool(s: &Arc<CudaStream>, bytes: usize) -> Result<Arc<crate::hostmem::Pool>> {
+    s.context().bind_to_thread()?;
+    let mut host = std::ptr::null_mut();
+    check(unsafe { sys::cuMemHostAlloc(&mut host, bytes, sys::CU_MEMHOSTALLOC_PORTABLE) }, "cuMemHostAlloc")?;
+    let ctx = s.context().clone();
+    // SAFETY: the driver gave `bytes` at `host` to this pool alone
+    Ok(unsafe {
+        crate::hostmem::Pool::new(host as *mut u8, bytes, move |p| {
+            let _ = ctx.bind_to_thread();
+            sys::cuMemFreeHost(p.cast());
+        })
+    })
 }
 
 impl Drop for Region {
