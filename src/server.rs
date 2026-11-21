@@ -866,7 +866,7 @@ impl Sched {
             let s = &mut self.active[i];
             let replying = !s.reply().is_empty();
             let p = &s.job.params;
-            sampling.push(p.sampling().then(|| {
+            sampling.push((p.sampling() && self.m.samples_drafts()).then(|| {
                 let u = (0..mtp).map(|_| s.rng.next_f32()).collect();
                 DraftSampling { row: p.draft_row(replying), u }
             }));
@@ -1055,8 +1055,20 @@ struct Prepared {
 /// level when the kwargs leave it out: `enable_thinking`, and `reasoning_effort` (or `reasoning.effort`) in OpenAI's
 /// values: none and minimal turn thinking off, high is the template's xhigh (Qwen3.8's has xhigh, medium and low and
 /// raises on others), the rest goes to the template as it is.
-fn template_kwargs(body: &Json) -> serde_json::Map<String, Json> {
+/// Inkling's template (`inkling`) takes OpenAI's efforts as they are (none to max, or a number), and thinking off as
+/// effort none.
+fn template_kwargs(body: &Json, inkling: bool) -> serde_json::Map<String, Json> {
     let mut kwargs = body.get("chat_template_kwargs").and_then(Json::as_object).cloned().unwrap_or_default();
+    if inkling {
+        if let Some(e) = body.get("reasoning_effort").or(body.pointer("/reasoning/effort")) {
+            kwargs.entry("reasoning_effort").or_insert(e.clone());
+        }
+        let off = body.get("enable_thinking").or(kwargs.get("enable_thinking")) == Some(&json!(false));
+        if off {
+            kwargs.entry("reasoning_effort").or_insert(json!("none"));
+        }
+        return kwargs;
+    }
     if let Some(t) = body.get("enable_thinking").filter(|t| t.is_boolean()) {
         kwargs.entry("enable_thinking").or_insert(t.clone());
     }
@@ -1077,7 +1089,7 @@ fn prepare(app: &App, body: &Json) -> Result<Prepared> {
     let (adapter, model) = app.model(body)?;
     let messages = body.get("messages").filter(|m| m.is_array()).context("messages must be an array")?;
     let tools = body.get("tools").filter(|t| t.as_array().is_some_and(|a| !a.is_empty()));
-    let kwargs = template_kwargs(body);
+    let kwargs = template_kwargs(body, app.chat.inkling);
     let prompt_text = app.chat.render(messages, tools, &kwargs)?;
     let prompt = app.chat.encode(&prompt_text)?;
     let thinking = prompt_text.trim_end().ends_with("<think>");
@@ -1118,7 +1130,7 @@ fn prepare(app: &App, body: &Json) -> Result<Prepared> {
         },
         model,
         rx,
-        parser: OutputParser::new(thinking, tools),
+        parser: app.chat.output_parser(thinking, tools),
         thinking,
         stream: body.get("stream").and_then(Json::as_bool).unwrap_or(false),
         include_usage: body.pointer("/stream_options/include_usage").and_then(Json::as_bool).unwrap_or(false),
@@ -1994,7 +2006,7 @@ mod tests {
 
     #[test]
     fn openai_thinking_fields_reach_the_template() {
-        let k = |b: Json| Json::Object(template_kwargs(&b));
+        let k = |b: Json| Json::Object(template_kwargs(&b, false));
         assert_eq!(k(json!({})), json!({}));
         assert_eq!(k(json!({"reasoning_effort": "low"})), json!({"reasoning_effort": "low"}));
         assert_eq!(k(json!({"reasoning_effort": "high"})), json!({"reasoning_effort": "xhigh"}));

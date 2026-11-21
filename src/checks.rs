@@ -112,6 +112,10 @@ pub fn check(opts: &Opts, dir: &str, reference: &str, chunk: usize) -> Result<()
             (ints(&r, &format!("pos_{p}"))?, floats(&r, &format!("logits_{p}"))?, 0)
         };
         let topk_ids = if topk { ints(&r, &format!("topk_ids_{p}"))? } else { Vec::new() };
+        // the reference's logit rows may be the real vocabulary, narrower than ours (Inkling's: 200,058 of 200,064,
+        // rounded up for the sampler's bit sets; ours are -inf there)
+        let width = if topk || pos.is_empty() { vocab } else { ref_logits.len() / pos.len() };
+        ensure!(width <= vocab, "reference logits {width} wide, the model's {vocab}");
         let ref_argmax = ints(&r, &format!("argmax_{p}"))?;
         let ref_gen = ints(&r, &format!("gen_{p}"))?;
         let (mut agree, mut max_diff, mut sum_diff, mut compared) = (0, 0f32, 0f64, 0);
@@ -148,8 +152,8 @@ pub fn check(opts: &Opts, dir: &str, reference: &str, chunk: usize) -> Result<()
                     }
                     compared += 1;
                 } else if let Some(row) = pos.iter().position(|&q| q as usize == at) {
-                    let theirs = &ref_logits[row * vocab..(row + 1) * vocab];
-                    for (t, (a, b)) in ours.iter().zip(theirs).enumerate() {
+                    let theirs = &ref_logits[row * width..(row + 1) * width];
+                    for (t, (a, b)) in ours[..width].iter().zip(theirs).enumerate() {
                         let d = (a - b).abs();
                         if d > max_diff {
                             (max_diff, worst) = (d, (at, t, *a, *b));
@@ -181,7 +185,7 @@ pub fn check(opts: &Opts, dir: &str, reference: &str, chunk: usize) -> Result<()
             out.push((format!("argmax_{p}"), Dtype::I32, vec![our_argmax.len()], le_i32(&our_argmax)));
             out.push((format!("gen_{p}"), Dtype::I32, vec![generated.len()], le_i32(&generated)));
         }
-        let mean = sum_diff / (compared * if topk { k } else { vocab }) as f64;
+        let mean = sum_diff / (compared * if topk { k } else { width }) as f64;
         means.push(mean as f32);
         println!(
             "prompt {p}: {} tokens, argmax agrees at {agree}/{}, {} at {compared} positions: max |diff| {max_diff:.4} \

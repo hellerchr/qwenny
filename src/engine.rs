@@ -47,18 +47,34 @@ pub fn backend() -> Backend {
     *CURRENT.get_or_init(|| if cfg!(has_cuda) { Backend::Cuda } else { Backend::Mlx })
 }
 
-/// That the model in `dir` is one this engine runs
-pub fn ensure_qwen(dir: &Path) -> Result<()> {
+/// The model families the engine runs
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Family {
+    /// Qwen3.5 / Qwen3.8 (model_type qwen3_5)
+    Qwen,
+    /// Inkling 2 Mini (model_type inkling2_loop): CUDA only, inference only, text only
+    Inkling,
+}
+
+/// Which family the model in `dir` is, if the engine runs it
+pub fn family(dir: &Path) -> Result<Family> {
     let config: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("config.json"))?)
         .with_context(|| format!("{}/config.json", dir.display()))?;
     match config["model_type"].as_str() {
-        Some("qwen3_5") => Ok(()),
+        Some("qwen3_5") => Ok(Family::Qwen),
+        Some("inkling2_loop") => Ok(Family::Inkling),
         other => bail!(
-            "{}: a {} model; this engine runs Qwen3.5 / Qwen3.8 (model_type qwen3_5, e.g. Qwen/Qwen3.5-4B)",
+            "{}: a {} model; this engine runs Qwen3.5 / Qwen3.8 (model_type qwen3_5, e.g. Qwen/Qwen3.5-4B) and \
+             Inkling 2 Mini (inkling2_loop)",
             dir.display(),
             other.unwrap_or("?")
         ),
     }
+}
+
+/// That the model in `dir` is one this engine runs
+pub fn ensure_supported(dir: &Path) -> Result<()> {
+    family(dir).map(|_| ())
 }
 
 /// The model in `dir` on the selected backend: `int8` weights (else 16-bit), `adapter` served unmerged for the slots
@@ -71,6 +87,14 @@ pub fn load(
     int8: bool,
     adapter: Option<&Adapter>,
 ) -> Result<Box<dyn Engine>> {
+    if family(dir)? == Family::Inkling {
+        ensure!(adapter.is_none(), "LoRA adapters: Qwen models only");
+        ensure!(backend() == Backend::Cuda, "Inkling 2 Mini runs on the CUDA backend only");
+        #[cfg(has_cuda)]
+        return Ok(Box::new(crate::cuda::inkling::Model::load(dir, max_ctx, slots)?));
+        #[cfg(not(has_cuda))]
+        bail!("no cuda backend in this build");
+    }
     if let Some(a) = adapter {
         a.check(&crate::checkpoint::Checkpoint::open(dir)?)?;
     }
@@ -153,6 +177,11 @@ pub trait Engine {
     /// Whether the model has a draft layer for speculative decoding (the checkpoint's MTP layer)
     fn has_draft(&self) -> bool {
         false
+    }
+    /// Whether the draft layer draws sampled requests' drafts from its distribution (Engine::draft's `sampling`;
+    /// the sampler then checks them against it); else its drafts are greedy and checked as plain drafts
+    fn samples_drafts(&self) -> bool {
+        true
     }
     /// Drafts per step from the model's draft layer, unless --drafts asks for another depth. 4: a step of 5 tokens is
     /// still two tiles of the 27B's decode attention, which reads the cache once for all of them
@@ -254,14 +283,15 @@ pub fn out_of_memory(e: &anyhow::Error) -> bool {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn only_qwen_models_run() {
+    fn only_qwen_and_inkling_models_run() {
         let dir = std::env::temp_dir().join(format!("qwenny-ensure-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let with = |model_type: &str| {
             std::fs::write(dir.join("config.json"), format!("{{\"model_type\": \"{model_type}\"}}")).unwrap();
-            super::ensure_qwen(&dir)
+            super::ensure_supported(&dir)
         };
         assert!(with("qwen3_5").is_ok());
+        assert!(with("inkling2_loop").is_ok());
         assert!(with("llama").unwrap_err().to_string().contains("a llama model"));
         std::fs::remove_dir_all(&dir).unwrap();
     }

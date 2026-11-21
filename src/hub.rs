@@ -13,7 +13,7 @@ const NEEDED: [&str; 3] = ["config.json", "tokenizer.json", "tokenizer_config.js
 /// A local model directory as given, or the directory of a Hugging Face id (`Qwen/Qwen3.5-4B`) in the cache,
 /// downloaded first when missing (the repository's top-level files but GGUF ones, all of one commit: a model repository
 /// may also hold other variants in folders and GGUF builds, tens of GB the engine does not read). Either must be a model
-/// the engine runs (`engine::ensure_qwen`).
+/// the engine runs (`engine::ensure_supported`).
 pub fn resolve(model: &str) -> Result<PathBuf> {
     let p = Path::new(model);
     let dir = if p.exists() {
@@ -33,7 +33,7 @@ pub fn resolve(model: &str) -> Result<PathBuf> {
         "{} has no model.safetensors(.index.json): not a model directory",
         dir.display()
     );
-    crate::engine::ensure_qwen(&dir)?;
+    crate::engine::ensure_supported(&dir)?;
     Ok(dir)
 }
 

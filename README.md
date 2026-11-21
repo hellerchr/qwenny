@@ -48,6 +48,9 @@ Swift 1.5 (Qwen3.8-27B, int4) on one RTX 3090 at 350 W, default settings (a cont
 | Prefill, 2,048-token chunks | ~1,860 tok/s |
 | Prefill, a 32k-token context | ~1,660 tok/s |
 
+Inkling 2 Mini (exact NVFP4 / MXFP8 checkpoint, f32 activations) on the same GPU, `tools/decode_bench.py` greedy,
+one stream: ~147 tok/s with its DSpark drafter (6 drafts a step), ~100 tok/s without.
+
 Decode speed depends on the text: the more predictable it is (code, structured output), the more drafts are
 accepted per step. Decode: tokens per second on the client's wall clock from the first streamed token to the end of the
 reply. Prefill: `qwenny bench`'s wall clock around synchronized steps.
@@ -58,6 +61,11 @@ reply. Prefill: `qwenny bench`'s wall clock around synchronized steps.
 Qwen3.8-27B. Weights in bf16, or pre-quantized as compressed-tensors `pack-quantized` int4 / int8 (llm-compressor,
 AutoRound, GPTQModel), symmetric or with zero points. A model without an MTP layer decodes without drafts, except
 n-gram chains on deterministic requests.
+
+`model_type` inkling2_loop: Thinking Machines' Inkling 2 Mini (text; CUDA only, 24 GB), its experts in the checkpoint's
+NVFP4 / MXFP8, everything else bf16 with f32 activations and KV cache. Its DSpark drafter (`mtp.safetensors`) drafts
+from a 49,152-token draft vocabulary (`mtp_draft_vocab_ids.pt`, made by `tools/make_draft_vocab_inkling.py`; without
+it, from the whole vocabulary); drafts are verified exactly.
 
 ## MLX on Apple Silicon
 
@@ -277,7 +285,8 @@ src/download.rs                 the page's download of the served model's files 
 src/chat.rs, src/decide.rs      chat template and tool calls; decisions
 src/sample.rs                   sampling parameters, host reference sampler
 src/checkpoint.rs, src/hub.rs   weight loading and formats; Hugging Face downloads
-src/cuda/                       device code: products, steps, graphs (core.rs), the model (qwen/), training runtime
+src/cuda/                       device code: products, steps, graphs (core.rs), the models (qwen/, inkling/), training
+                                runtime
 src/mlx/, vendor/mlx-sys        the MLX backend (Metal shaders, MLX's CUDA backend)
 src/training.rs, src/preference.rs, src/lora.rs
                                 LoRA and preference training, adapter loading, merging and baking

@@ -3,12 +3,12 @@
 # with a pass criterion each, after `cargo test`: OK / FAIL per check, exit status 1 if any failed.
 #
 #   tools/checks.sh changed          the areas the uncommitted changes touch (git diff HEAD); see `areas_of`
-#   tools/checks.sh <area>...        qwen-train qwen-dpo qwen-train-27b chat qwen-infer mlx, or all (all
-#                                    but qwen-train-27b and mlx)
+#   tools/checks.sh <area>...        qwen-train qwen-dpo qwen-train-27b chat qwen-infer mlx inkling, or all (all
+#                                    but qwen-train-27b, mlx and inkling)
 #   --make                           make missing references (else a missing one is a FAIL that prints its command)
 #
-# qwen-train-27b runs on the RTX 3090 VM only (the 27B needs 24 GB): tools/vm.sh tools/checks.sh qwen-train-27b, after
-# asking whoever uses the 3090. Every other area runs on the local GPU. Python: QWENNY_PY (default the venv below).
+# qwen-train-27b and inkling run on the RTX 3090 VM only (the 27B and Inkling 2 Mini need 24 GB): tools/vm.sh
+# tools/checks.sh qwen-train-27b, after asking whoever uses the 3090. Every other area runs on the local GPU. Python: QWENNY_PY (default the venv below).
 set -uo pipefail
 cd "$(dirname "$0")/.."
 BIN=${QWENNY_BIN:-target/release/qwenny}
@@ -24,6 +24,10 @@ FJ=$HOME/.cache/qwenny/fjordhaus-data/data   # Fjordhaus train.jsonl / dev.jsonl
 Q27=/opt/qwen38/models/Qwen3.8-27B-W4A16-AutoRound
 W4A16=RedHatAI/Qwen3.5-4B-quantized.w4a16
 LORA=$QREF/lora-adapter               # the LoRA references' adapter (rank 16, every linear layer, random B)
+INK=/data/models/Inkling-2-Mini       # Inkling 2 Mini (VM)
+IREF=$HOME/qref/inkling                # its references (VM)
+# Transformers with inkling2_loop (PR #51050 until a release has it)
+INK_PY=${INKLING_PY:-/data/inkling-ref/.venv/bin/python}
 
 snapshot() { "$PY" -c "from huggingface_hub import snapshot_download as s; print(s('$1', local_files_only=True))"; }
 
@@ -45,6 +49,8 @@ make_ref() {
         $QREF/lora-ref-w4a16.safetensors)
             echo "$PY tools/make_reference_lora.py Qwen/Qwen3.5-4B $FJ/dev.jsonl $1 $LORA --weights=\$(snapshot $W4A16)" ;;
         $QREF/lora-ref.safetensors) echo "$PY tools/make_reference_lora.py Qwen/Qwen3.5-4B $FJ/dev.jsonl $1 $LORA" ;;
+        # float32 from the checkpoint's packed experts (dequantized per routed expert as Transformers does on load)
+        $IREF/reference.safetensors) echo "$INK_PY tools/make_reference_inkling.py $INK $FJ/dev.jsonl $1" ;;
         $VREF/train-grads-27b-4l.safetensors) echo "$PY tools/make_train_reference.py grads $Q27 $FJ $1 3 4 --weights=$Q27" ;;
         *) echo "no recipe for $1" ;;
     esac
@@ -247,6 +253,17 @@ area() {
             if need "$QREF/mtp-ref.safetensors"; then   # no pass criterion yet: its result, to compare by eye
                 echo "INFO  mtpcheck: $($BIN mtpcheck "$QREF/mtp-ref.safetensors" --model=Qwen/Qwen3.5-4B 2>&1 | tail -1)"
             fi ;;
+        inkling)
+            # Inkling 2 Mini (the 3090): its template and tokenizer, logits vs. Transformers float32 in prompt chunks of
+            # 64 (check's most) and 7 (many steps through the KV rings and convolution states). The 2,933-token prompt's
+            # mean is 0.0134: routing ties (make_reference_inkling.py --margins: margins down to 0 at position 1023,
+            # 3e-7 at 520) flip with the summation order, and Transformers differs from itself by 0.19 at 1023 between
+            # two prompt lengths; the short prompts agree to 1e-5
+            chatcheck tools/tokref-inkling.json --model=$INK
+            logits "Inkling 2 Mini" "$IREF/reference.safetensors" 0.03 --model=$INK
+            logits "Inkling 2 Mini, chunks of 7" "$IREF/reference.safetensors" 0.03 7 --model=$INK
+            # the DSpark drafter's drafts (1 to 7 a step) give the tokens of one token per step
+            speccheck --model=$INK ;;
         mlx)
             # the MLX backend (built with --features mlx): the reference limits CUDA has, MLX's logits within about 1.6x the
             # distance to CUDA's measured on the 5080 (16-bit 0.016, int8 0.025, int4 0.021), the rollback, and (INFO)
@@ -276,6 +293,7 @@ area() {
 # areas_of <file>: the areas a changed file can break (the map AGENTS.md describes)
 areas_of() {
     case $1 in
+        kernels/inkling.cu|src/cuda/inkling/*|tools/make_reference_inkling.py|tools/tokref-inkling.json) ;;
         kernels/qwen_train.cu|kernels/train_common.cuh|src/cuda/qwen/train.rs|src/cuda/qwen/train/*|src/cuda/learn.rs\
         |src/training.rs|tools/make_train_reference.py) echo qwen-train qwen-dpo ;;
         src/preference.rs|tools/make_dpo_reference.py) echo qwen-dpo ;;
@@ -302,11 +320,14 @@ for a in "$@"; do
         changed)
             files=$(git diff --name-only HEAD; git ls-files --others --exclude-standard src kernels tools vendor)
             mapfile -t found < <(for f in $files; do areas_of "$f"; done | tr ' ' '\n' | grep . | sort -u)
-            [ ${#found[@]} -eq 0 ] && echo "the changes touch no checked area" && exit 0
-            echo "changed: $(echo $files | tr '\n' ' ')-> ${found[*]}"
+            echo "changed: $(echo $files | tr '\n' ' ')-> ${found[*]:-no area here}"
             if grep -qE '^(kernels/qwen_train.cu|src/cuda/qwen/(train|mod).rs|src/checkpoint.rs)$' <<<"$files"; then
                 echo "NOTE  these files reach the 27B too: also run tools/vm.sh tools/checks.sh qwen-train-27b (on the 3090)"
             fi
+            if grep -qE '^(kernels/(inkling.cu|common.cuh|sampling.cuh)|src/cuda/(inkling/.*|core.rs)|src/(chat|engine|checks|server).rs|tools/(make_reference_inkling.py|tokref-inkling.json|checks.sh))$' <<<"$files"; then
+                echo "NOTE  these files reach Inkling 2 Mini: also run tools/checks.sh inkling on the 3090"
+            fi
+            [ ${#found[@]} -eq 0 ] && echo "the changes touch no checked area here" && exit 0
             args+=("${found[@]}") ;;
         *) args+=("$a") ;;
     esac

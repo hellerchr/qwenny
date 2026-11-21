@@ -15,6 +15,8 @@ pub struct Chat {
     /// Every token that ends a reply: the tokenizer's eos token (`<|im_end|>`), `<|endoftext|>` and config.json's
     /// eos_token_id.
     ends: Vec<u32>,
+    /// Inkling's message format (`<|message_model|>`, `<|content_text|>`, ...) instead of Qwen's
+    pub inkling: bool,
 }
 
 /// A float as Python's repr writes it: the shortest digits that round-trip, fixed from 1e-4 up to 1e16, else an exponent
@@ -39,29 +41,34 @@ fn py_float(x: f64) -> String {
     format!("{mantissa}e{}{:02}", if exp < 0 { '-' } else { '+' }, exp.abs())
 }
 
-/// JSON like Python's `json.dumps(v, ensure_ascii=False)`, which HF's `tojson` uses: ", " and ": " separators,
-/// insertion order, no HTML escaping.
-fn py_json(v: &Json, out: &mut String) {
+/// JSON like Python's `json.dumps(v, ensure_ascii=False, separators=sep, sort_keys=sort_keys)`, which HF's `tojson`
+/// uses (its default separators ", " and ": "): insertion order unless sorted, no HTML escaping.
+fn py_json_with(v: &Json, out: &mut String, sep: (&str, &str), sort_keys: bool) {
     match v {
         Json::Array(a) => {
             out.push('[');
             for (i, x) in a.iter().enumerate() {
                 if i > 0 {
-                    out.push_str(", ");
+                    out.push_str(sep.0);
                 }
-                py_json(x, out);
+                py_json_with(x, out, sep, sort_keys);
             }
             out.push(']');
         }
         Json::Object(o) => {
             out.push('{');
-            for (i, (k, x)) in o.iter().enumerate() {
+            let mut items: Vec<(&String, &Json)> = o.iter().collect();
+            if sort_keys {
+                // Python sorts str keys by code point, as Rust's str ordering of UTF-8 does
+                items.sort_by(|a, b| a.0.cmp(b.0));
+            }
+            for (i, (k, x)) in items.into_iter().enumerate() {
                 if i > 0 {
-                    out.push_str(", ");
+                    out.push_str(sep.0);
                 }
                 out.push_str(&serde_json::to_string(k).unwrap());
-                out.push_str(": ");
-                py_json(x, out);
+                out.push_str(sep.1);
+                py_json_with(x, out, sep, sort_keys);
             }
             out.push('}');
         }
@@ -152,10 +159,18 @@ impl Chat {
             if kw.get::<Option<bool>>("ensure_ascii")? == Some(true) {
                 return Err(Error::new(ErrorKind::InvalidOperation, "tojson: ensure_ascii=True is not supported"));
             }
+            // json.dumps' separators and sort_keys (Inkling's template uses both)
+            let sort_keys = kw.get::<Option<bool>>("sort_keys")?.unwrap_or(false);
+            let sep: Option<Vec<String>> = kw.get("separators")?;
             kw.assert_all_used()?;
+            let sep = match &sep {
+                None => (", ", ": "),
+                Some(v) if v.len() == 2 => (v[0].as_str(), v[1].as_str()),
+                Some(v) => return Err(Error::new(ErrorKind::InvalidOperation, format!("tojson: separators {v:?}"))),
+            };
             let j = serde_json::to_value(&v).map_err(|e| Error::new(ErrorKind::InvalidOperation, e.to_string()))?;
             let mut s = String::new();
-            py_json(&j, &mut s);
+            py_json_with(&j, &mut s, sep, sort_keys);
             Ok(Value::from_safe_string(s))
         });
         // Python's str(): Qwen's template writes a tool call's boolean and null arguments as True, False and None
@@ -188,7 +203,17 @@ impl Chat {
         );
         ends.sort_unstable();
         ends.dedup();
-        Ok(Chat { env, tok, bos, ends })
+        let inkling = tok.token_to_id(INK_TEXT).is_some() && tok.token_to_id(INK_END).is_some();
+        Ok(Chat { env, tok, bos, ends, inkling })
+    }
+
+    /// The parser of this model's replies; `thinking`: the prompt ended inside a think block (Qwen)
+    pub fn output_parser(&self, thinking: bool, tools: Option<&Json>) -> OutputParser {
+        let mut p = OutputParser::new(thinking, tools);
+        if self.inkling {
+            p.ink = Some(Ink::default());
+        }
+        p
     }
 
     /// The token that opens a turn of the conversation (`<|im_start|>`), if the vocabulary has it: a
@@ -451,6 +476,104 @@ pub struct OutputParser {
     tool_text: String,
     /// the request's tools' parameter types; `Some` only when the request has tools
     schemas: Option<Schemas>,
+    /// Inkling's format (Chat::output_parser)
+    ink: Option<Ink>,
+}
+
+const INK_END: &str = "<|end_message|>";
+const INK_TEXT: &str = "<|content_text|>";
+const INK_THINK: &str = "<|content_thinking|>";
+const INK_TOOL: &str = "<|content_invoke_tool_json|>";
+/// Every content marker starts so
+const INK_CONTENT: &str = "<|content_";
+
+/// What an Inkling reply's message holds
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum InkKind {
+    Thinking,
+    Text,
+    Tool,
+    /// a content kind this parser does not know: dropped
+    Other,
+}
+
+/// The state of an Inkling reply: messages `<|message_model|>[name]<|content_KIND|>...<|end_message|>` (KIND thinking,
+/// text or invoke_tool_json), then `<|content_model_end_sampling|>` (the eos token, not streamed). Headers and markers
+/// are not output; a tool call's body is `{"name": ..., "args": {...}}`.
+#[derive(Default)]
+struct Ink {
+    pending: String,
+    kind: Option<InkKind>,
+    tool: String,
+    calls: Vec<ToolCall>,
+}
+
+impl Ink {
+    fn push(&mut self, delta: &str, out: &mut Vec<Piece>) {
+        self.pending.push_str(delta);
+        loop {
+            match self.kind {
+                None => {
+                    // outside a message's content: skip to the next content marker
+                    let Some(i) = self.pending.find(INK_CONTENT) else {
+                        let keep = partial_tag(&self.pending, INK_CONTENT);
+                        self.pending.drain(..self.pending.len() - keep);
+                        return;
+                    };
+                    let Some(j) = self.pending[i..].find("|>") else {
+                        self.pending.drain(..i);
+                        return;
+                    };
+                    let marker = &self.pending[i..i + j + 2];
+                    self.kind = Some(match marker {
+                        INK_THINK => InkKind::Thinking,
+                        INK_TEXT => InkKind::Text,
+                        INK_TOOL => InkKind::Tool,
+                        _ => InkKind::Other,
+                    });
+                    self.pending.drain(..i + j + 2);
+                }
+                Some(kind) => {
+                    let (body, done) = match self.pending.find(INK_END) {
+                        Some(e) => (self.pending[..e].to_string(), Some(e + INK_END.len())),
+                        None => {
+                            let keep = partial_tag(&self.pending, INK_END);
+                            (self.pending[..self.pending.len() - keep].to_string(), None)
+                        }
+                    };
+                    match kind {
+                        InkKind::Thinking if !body.is_empty() => out.push(Piece::Reasoning(body.clone())),
+                        InkKind::Text if !body.is_empty() => out.push(Piece::Content(body.clone())),
+                        InkKind::Tool => self.tool.push_str(&body),
+                        _ => {}
+                    }
+                    match done {
+                        Some(d) => {
+                            self.pending.drain(..d);
+                            if kind == InkKind::Tool {
+                                self.end_tool();
+                            }
+                            self.kind = None;
+                        }
+                        None => {
+                            self.pending.drain(..body.len());
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn end_tool(&mut self) {
+        let text = std::mem::take(&mut self.tool);
+        if let Ok(v) = serde_json::from_str::<Json>(&text)
+            && let Some(name) = v["name"].as_str()
+        {
+            let args = if v["args"].is_object() { v["args"].clone() } else { json!({}) };
+            self.calls.push(ToolCall { name: name.to_string(), arguments: args });
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -470,10 +593,15 @@ impl OutputParser {
             gap: String::new(),
             tool_text: String::new(),
             schemas: tools.map(schemas),
+            ink: None,
         }
     }
 
     pub fn push(&mut self, delta: &str, out: &mut Vec<Piece>) {
+        if let Some(ink) = self.ink.as_mut() {
+            ink.push(delta, out);
+            return;
+        }
         if self.mode == Mode::Tools {
             self.tool_text.push_str(delta);
             return;
@@ -527,6 +655,16 @@ impl OutputParser {
     /// The reply is complete: flush what was held back and return the tool calls. Held-back text that holds no tool
     /// call (a model talking about the format, a call cut off by the token limit) is content.
     pub fn finish(&mut self, out: &mut Vec<Piece>) -> Vec<ToolCall> {
+        if let Some(ink) = self.ink.as_mut() {
+            // a message cut off by the token limit: its text is out already; an unfinished tool call is dropped
+            let rest = std::mem::take(&mut ink.pending);
+            match ink.kind {
+                Some(InkKind::Thinking) if !rest.is_empty() => out.push(Piece::Reasoning(rest)),
+                Some(InkKind::Text) if !rest.is_empty() => out.push(Piece::Content(rest)),
+                _ => {}
+            }
+            return std::mem::take(&mut ink.calls);
+        }
         let rest = std::mem::take(&mut self.pending);
         self.emit(rest.trim_end().to_string(), out);
         if self.mode != Mode::Tools {
@@ -567,6 +705,49 @@ pub mod test_models {
 
 #[cfg(test)]
 mod tests {
+    fn ink_run(text: &str, n: usize) -> (String, String, Vec<ToolCall>) {
+        let mut p = OutputParser::new(false, None);
+        p.ink = Some(Ink::default());
+        let mut pieces = Vec::new();
+        let chars: Vec<char> = text.chars().collect();
+        for c in chars.chunks(n) {
+            p.push(&c.iter().collect::<String>(), &mut pieces);
+        }
+        let calls = p.finish(&mut pieces);
+        let (mut r, mut c) = (String::new(), String::new());
+        for x in pieces {
+            match x {
+                Piece::Reasoning(s) => r.push_str(&s),
+                Piece::Content(s) => c.push_str(&s),
+            }
+        }
+        (r, c, calls)
+    }
+
+    #[test]
+    fn inkling_replies_split_into_reasoning_content_and_tool_calls() {
+        let text = "<|message_model|><|content_thinking|>Let me think.<|end_message|><|message_model|>\
+                    <|content_text|>Paris is the capital.<|end_message|><|message_model|>get_weather\
+                    <|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\"}}<|end_message|>";
+        for n in [1, 2, 3, 7, 1000] {
+            let (r, c, calls) = ink_run(text, n);
+            assert_eq!(r, "Let me think.", "chunks of {n}");
+            assert_eq!(c, "Paris is the capital.", "chunks of {n}");
+            assert_eq!(calls, vec![ToolCall { name: "get_weather".into(), arguments: json!({"city": "Paris"}) }]);
+        }
+        // cut off by the token limit
+        let (r, c, calls) = ink_run("<|message_model|><|content_thinking|>Hmm, so<|end_mess", 4);
+        assert_eq!((r.as_str(), c.as_str(), calls.len()), ("Hmm, so<|end_mess", "", 0));
+    }
+
+    #[test]
+    fn tojson_takes_separators_and_sort_keys() {
+        let v = json!({"b": [1, 2.5], "a": {"y": null, "x": "é"}});
+        let mut s = String::new();
+        py_json_with(&v, &mut s, (",", ":"), true);
+        assert_eq!(s, r#"{"a":{"x":"é","y":null},"b":[1,2.5]}"#);
+    }
+
     #[test]
     fn floats_as_python_writes_them() {
         for (x, want) in [

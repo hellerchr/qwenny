@@ -1,6 +1,7 @@
 """Prompts of varied conversations rendered and tokenized by Transformers, for `qwenny chatcheck`.
 Usage: ~/.cache/qwenny/venv/bin/python tools/make_tokref.py [model dir or HF id] [out.json]
-(defaults: Qwen/Qwen3.5-4B, tools/tokref-qwen.json)
+(defaults: Qwen/Qwen3.5-4B, tools/tokref-qwen.json; Inkling 2 Mini: tools/tokref-inkling.json, with its
+reasoning_effort cases)
 Per case: name, messages (OpenAI format, tool call arguments as objects: Transformers' template needs them so), tools,
 kwargs (chat_template_kwargs), text (apply_chat_template, tokenize=False, add_generation_prompt=True) and ids
 (apply_chat_template, tokenize=True)."""
@@ -64,6 +65,14 @@ cases = [
     ("tool calls with function key absent and arguments empty",
      [U("Ping"), A("pong?", tool_calls=[{"function": {"name": "ping", "arguments": {}}}]), T("ok")], None, {"enable_thinking": False}),
 ]
+
+if json.load(open(os.path.join(model, "config.json")))["model_type"] == "inkling2_loop" if os.path.isdir(model) else False:
+    cases += [
+        ("reasoning effort low", [U("What is 17 * 23?")], None, {"reasoning_effort": "low"}),
+        ("reasoning effort as a number, system first", [S("Be brief."), U("Why is the sky blue?")], None,
+         {"reasoning_effort": 0.35}),
+        ("reasoning effort none, tools", [U("Weather in Paris?")], [WEATHER], {"reasoning_effort": "none"}),
+    ]
 
 res = []
 for name, messages, tools, kwargs in cases:
