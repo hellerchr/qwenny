@@ -1030,9 +1030,12 @@ fn usage(prompt_tokens: usize, completion_tokens: usize) -> Json {
 
 /// Sampling parameters the request leaves out: the model card's general ones, which depend on thinking (the prompt opened
 /// a think block), with its presence penalty of 1.5 (against endless thinking: the card's advice for both modes).
-fn sampling_defaults(thinking: bool) -> Params {
+/// Inkling 2 Mini: the same without the penalty (Qwen's card's advice; Inkling's generation_config has none, and a
+/// request without penalties at temperature 0 is greedy: argmax, n-gram chains).
+fn sampling_defaults(thinking: bool, inkling: bool) -> Params {
     let (temperature, top_p, top_k) = if thinking { (1.0, 0.95, 20) } else { (0.7, 0.8, 20) };
-    Params { temperature, top_p, top_k, repetition_penalty: 1.0, presence_penalty: 1.5, seed: 0 }
+    let presence_penalty = if inkling { 0.0 } else { 1.5 };
+    Params { temperature, top_p, top_k, repetition_penalty: 1.0, presence_penalty, seed: 0 }
 }
 
 /// A rendered, tokenized request; `thinking`: the prompt opened a think block, so output starts as reasoning.
@@ -1089,7 +1092,7 @@ fn prepare(app: &App, body: &Json) -> Result<Prepared> {
     let prompt_text = app.chat.render(messages, tools, &kwargs)?;
     let prompt = app.chat.encode(&prompt_text)?;
     let thinking = prompt_text.trim_end().ends_with("<think>");
-    let d = sampling_defaults(thinking);
+    let d = sampling_defaults(thinking, app.chat.inkling);
     let f = |k: &str| body.get(k).and_then(Json::as_f64);
     let params = Params {
         temperature: f("temperature").map_or(d.temperature, |t| t as f32),
@@ -1674,7 +1677,7 @@ mod tests {
 
     #[test]
     fn sampling_defaults_follow_thinking() {
-        let q = sampling_defaults;
+        let q = |t| sampling_defaults(t, false);
         assert!(
             (q(true).temperature, q(true).top_p, q(true).top_k, q(true).repetition_penalty) == (1.0, 0.95, 20, 1.0)
         );
