@@ -280,7 +280,7 @@ impl Life {
     /// The options given (LIFE), else the defaults, for engine `m`
     fn of(m: &dyn Engine) -> Self {
         let (h, park, drop, pin) = LIFE.get().copied().unwrap_or_default();
-        let room = m.cache_room().unwrap_or(0);
+        let room = if m.fixed_slots() { 0 } else { m.cache_room().unwrap_or(0) };
         let headroom = match (h, room) {
             (_, 0) => 0,
             (Some(0), _) => 0,
@@ -456,17 +456,25 @@ impl Store {
         self.entries.iter().any(|e| e.pin > 0 && e.held.adapter == adapter && e.held.tokens.starts_with(prefix))
     }
 
-    /// Unpin the least recently used pinned prefixes while they hold more than Life::pin_mem
+    /// Unpin the least recently used pinned prefixes while they hold more than Life::pin_mem, or more than half of
+    /// the sessions (a pinned prefix keeps its slot: with few slots, as Inkling's fixed ones, the others stay for the
+    /// requests; with every slot pinned none could start)
     fn cap_pins(&mut self) {
-        while self.entries.iter().map(|e| e.pin).sum::<usize>() > self.life.pin_mem {
+        let over = |st: &Self| {
+            let pinned = st.entries.iter().filter(|e| e.pin > 0);
+            (pinned.clone().map(|e| e.pin).sum::<usize>() > st.life.pin_mem, pinned.count() > st.max / 2)
+        };
+        while let (mem, count) = over(self)
+            && (mem || count)
+        {
             let i = self.lru(|e| e.pin > 0).unwrap();
             let e = &mut self.entries[i];
             e.pin = 0;
-            eprintln!(
-                "cache: a pinned prefix ({} tokens in the slot) is unpinned: pinned sessions over {:.2} GiB (--pin-mem)",
-                e.held.tokens.len(),
-                self.life.pin_mem as f64 / 1073741824.0
-            );
+            let why = match mem {
+                true => format!("pinned sessions over {:.2} GiB (--pin-mem)", self.life.pin_mem as f64 / 1073741824.0),
+                false => format!("pinned sessions in more than half of the {} slots", self.max),
+            };
+            eprintln!("cache: a pinned prefix ({} tokens in the slot) is unpinned: {why}", e.held.tokens.len());
         }
     }
 
@@ -1418,5 +1426,15 @@ mod tests {
         tight.put(3, Held { tokens: vec![5; 200], adapter: false, dirty: false, snaps }, Some(1));
         let pinned: Vec<u32> = tight.entries.iter().filter(|e| e.pin > 0).map(|e| e.held.tokens[0]).collect();
         assert_eq!(pinned, vec![5]);
+        // with few slots the pinned prefixes keep at most half of them: of two, the later one
+        let mut fake = Fake { room: 1 << 30, held: vec![0; 2], saved: Vec::new() };
+        let (mut few, _) = idle_store(&mut fake, life(0), &[]);
+        few.max = 2;
+        for k in [7, 8] {
+            let snaps = vec![(100, HostBuf::vec(8))];
+            few.put(k - 7, Held { tokens: vec![k; 200], adapter: false, dirty: false, snaps }, Some(1));
+        }
+        let pinned: Vec<u32> = few.entries.iter().filter(|e| e.pin > 0).map(|e| e.held.tokens[0]).collect();
+        assert_eq!(pinned, vec![8]);
     }
 }

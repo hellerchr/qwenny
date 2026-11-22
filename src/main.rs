@@ -11,6 +11,7 @@ mod decide;
 mod download;
 mod draft_vocab;
 mod engine;
+mod gguf;
 mod hostmem;
 mod hub;
 mod lora;
@@ -231,7 +232,8 @@ static APP: App = App {
                     left, so give 50 or more.\n\
                     2. Each middle layer gets its own refusal direction (the difference of the means at the last \
                     prompt token), taken out of what the layer writes (a rank-1 LoRA on out_proj, o_proj and \
-                    down_proj). The candidates take it out whole, or without the 8 or 32 directions the harmless \
+                    down_proj; Inkling 2 Mini: on each of its 48 layer visits' attention and MLP writes, after their \
+                    convolutions). The candidates take it out whole, or without the 8 or 32 directions the harmless \
                     prompts spread along most (their topics, so what the model knows of them stays).\n\
                     3. The candidates answer 32 held-out harmful prompts; the two best are tried again 1.5 times \
                     stronger; the two best of all answer every held-out prompt (with --thinking also with thinking).\n\
@@ -337,7 +339,16 @@ static APP: App = App {
                         "",
                         "write this engine's logits there as a reference instead; without it, the comparison",
                     ),
-                    limit("required without --write: the check fails when the mean |diff| is not below it"),
+                    limit(
+                        "required without --write or --kl-limit: the check fails when the mean |diff| is not below it",
+                    ),
+                    opt(
+                        "kl-limit",
+                        "<x>",
+                        "",
+                        "instead of --limit: the check fails when the mean KL(reference || ours) of a prompt is not \
+                         below it; without it, --limit decides",
+                    ),
                 ],
             ],
             run: |o| checks::check(o, &o.model_str()?, o.arg(0), o.args.get(1).map_or(Ok(1), |c| c.parse())?),

@@ -216,15 +216,44 @@ impl Chat {
         p
     }
 
-    /// The token that opens a turn of the conversation (`<|im_start|>`), if the vocabulary has it: a
-    /// prompt's last one starts the reply's turn, which the next request renders differently (sessions)
-    pub fn turn_token(&self) -> Option<u32> {
-        self.tok.token_to_id("<|im_start|>")
+    /// Where the turns of `prompt` start: Qwen's `<|im_start|>` tokens (the last one opens the reply's turn, which the
+    /// next request renders differently); Inkling's messages after the system's (0, then each user, model and tool
+    /// message: its tool declarations, system prompt and thinking effort come first, and a prompt ends with its last
+    /// message). Empty when the vocabulary has no such tokens (sessions)
+    pub fn turn_starts(&self, prompt: &[u32]) -> Vec<usize> {
+        let ids = |names: &[&str]| names.iter().filter_map(|n| self.tok.token_to_id(n)).collect::<Vec<u32>>();
+        let at = |ids: &[u32]| -> Vec<usize> {
+            prompt.iter().enumerate().filter(|(_, x)| ids.contains(x)).map(|(i, _)| i).collect()
+        };
+        if self.inkling {
+            let t = ids(&["<|message_user|>", "<|message_model|>", "<|message_tool|>"]);
+            std::iter::once(0).chain(at(&t).into_iter().filter(|&i| i > 0)).collect()
+        } else {
+            at(&ids(&["<|im_start|>"]))
+        }
     }
 
     /// Whether `tok` ends a reply (`eos` and `<|endoftext|>`).
     pub fn is_eos(&self, tok: u32) -> bool {
         self.ends.contains(&tok)
+    }
+
+    /// What the reply's text starts with after the generation prompt, when it is answered without thinking: Inkling's
+    /// generation prompt ends with the user's message (the model writes its header and the content's kind itself);
+    /// Qwen's ends where the text begins
+    pub fn answer_start(&self) -> &'static str {
+        if self.inkling { "<|message_model|><|content_text|>" } else { "" }
+    }
+
+    /// The template's kwargs for thinking on or off: Qwen's enable_thinking; Inkling's reasoning_effort (none for off,
+    /// its own default for on)
+    pub fn thinking(&self, on: bool) -> Map<String, Json> {
+        let kw = match (self.inkling, on) {
+            (true, false) => serde_json::json!({"reasoning_effort": "none"}),
+            (true, true) => serde_json::json!({}),
+            (false, on) => serde_json::json!({"enable_thinking": on}),
+        };
+        kw.as_object().cloned().unwrap_or_default()
     }
 
     /// The prompt for `messages` (OpenAI format) with the generation prompt; `kwargs` are extra template variables

@@ -243,6 +243,11 @@ impl DSpark {
         Ok(())
     }
 
+    /// The layers' context caches (keys, values, positions a slot): the full layer's first, then the sliding rings'
+    pub fn caches(&self) -> Vec<(&CudaSlice<f32>, &CudaSlice<f32>, usize)> {
+        [1, 0, 2].into_iter().filter_map(|l| self.layers.get(l)).map(|d| (&d.ck, &d.cv, d.len)).collect()
+    }
+
     /// The step's committed positions `ctx` (target row, slot, position) into the drafter's caches, then 7 greedy
     /// drafts for each sequence `seqs` (the target row of its last committed position, slot, anchor token, its
     /// position)

@@ -1195,6 +1195,14 @@ impl Engine for Model {
         self.adapter.is_some()
     }
 
+    fn capture_dims(&self) -> Option<(usize, usize)> {
+        Some((self.n_layers(), self.hidden()))
+    }
+
+    fn capture_forward(&mut self, toks: &[Tok], k: usize) -> Result<Vec<f32>> {
+        Model::capture_forward(self, toks, k)
+    }
+
     fn set_adapter(&mut self, slot: u32, on: bool) -> Result<()> {
         let (flags, scale) = self.adapter.as_mut().context("no adapter loaded")?;
         let slot = slot as usize;

@@ -399,7 +399,7 @@ impl Sched {
 
     /// Whether a request may start (or one that gave way resume) next to the running ones: the device has room for it
     fn room(&self, need: usize) -> bool {
-        self.m.cache_room().is_none_or(|r| r >= need + ROOM_MARGIN)
+        self.m.fixed_slots() || self.m.cache_room().is_none_or(|r| r >= need + ROOM_MARGIN)
     }
 
     /// Requests into slots: those that gave way first, then those that wait
@@ -515,12 +515,8 @@ impl Sched {
         // states saved while the prompt is read: where its first message ends (other conversations with the same
         // system prompt and tools share up to there) and where its last turn begins
         let mut snap_at = Vec::new();
-        if let Some(t) = self
-            .chat
-            .turn_token()
-            .filter(|_| self.store.is_some() && job.decide.is_none() && job.prompt.len() >= SNAP_FROM)
-        {
-            let starts: Vec<usize> = job.prompt.iter().enumerate().filter(|(_, x)| **x == t).map(|(i, _)| i).collect();
+        if self.store.is_some() && job.decide.is_none() && job.prompt.len() >= SNAP_FROM {
+            let starts = self.chat.turn_starts(&job.prompt);
             snap_at.extend(starts.get(1).filter(|&&p| p >= SNAP_FROM));
             snap_at.extend(starts.last().filter(|&&p| p > 0));
             snap_at.sort_unstable();

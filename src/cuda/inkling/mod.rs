@@ -17,14 +17,19 @@
 //! - Each visit has its own KV cache and convolution states.
 //!
 //! This first version computes everything in f32 (the dense weights widened from bf16, the experts dequantized in the
-//! products) for exactness against Transformers' float32 reference; the KV cache is f32. No drafts, adapters or saved
-//! sessions yet.
+//! products) for exactness against Transformers' float32 reference; the KV cache is f32.
+//!
+//! Saved sessions (Engine::save_kv, save_state): a slot's caches are fixed arrays, so a session is the full layers' keys
+//! and values per position (8 visits, and the drafter's full layer) and, as its recurrent state, what the sliding
+//! layers see from its end (their last WIN positions), the convolution states and the drafter's rings.
 mod dspark;
 
 use crate::cuda::core::{Graphs, MAX_OUT, SPEC_TOK, Segments, Step, cfg};
 use crate::engine::{Engine, Tok};
+use crate::hostmem::HostBuf;
+use crate::lora::Adapter;
 use anyhow::{Context, Result, bail, ensure};
-use cudarc::driver::{CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr, PushKernelArg};
+use cudarc::driver::{CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr, PushKernelArg, sys};
 use memmap2::Mmap;
 use safetensors::{Dtype, SafeTensors};
 use serde_json::Value as Json;
@@ -61,6 +66,16 @@ const CONV_RING: usize = 32;
 /// Device memory left free beside the caches for the step's buffers' growth, cuBLAS-free kernels' local memory and
 /// the driver
 const RESERVE: usize = 768 << 20;
+/// Most tiles of 8 slots the grouped experts of a prompt step of `n` tokens take (kernels/inkling.cu grp_plan: each
+/// expert's pairs padded to whole tiles) and most items (an expert and at most GRP_T8 = 4 of its tiles)
+/// 16-row tiles a warp of the grouped expert products takes (GRP_R in the kernels)
+const GRP_R: usize = 1;
+fn grp_tiles(n: usize) -> usize {
+    n + NE
+}
+fn grp_items(n: usize) -> usize {
+    grp_tiles(n) / 4 + NE
+}
 /// Steps of at most this many tokens take the decode path (kernels/inkling.cu DEC_TOK): fused kernels, products a
 /// warp per row; its multi-output buffers hold DEC_TOK rows each
 const DEC_TOK: usize = 16;
@@ -93,7 +108,24 @@ enum A {
     I(i32),
     F(f32),
     U(u64),
+    E(EditArg),
 }
+
+/// The edits of a visit an adapter may hold, in the engine's order
+pub const EDITS: [&str; 4] = ["attn_write", "mlp_write", "attn_read", "mlp_read"];
+
+/// An edit of what a visit writes or reads (kernels/inkling.cu Edit): A [r][H], B [H][r] f32, its scale, the slots' on flags
+/// (f32 [slots]); a null A: none
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct EditArg {
+    a: u64,
+    b: u64,
+    r: i32,
+    scale: f32,
+    on: u64,
+}
+unsafe impl cudarc::driver::DeviceRepr for EditArg {}
 
 /// The safetensors file's tensors, as stored
 struct Weights {
@@ -337,17 +369,28 @@ impl Layer {
     }
 }
 
-/// The caches of one layer visit: keys and values [slots][len][KVD] (len: the context, or the sliding ring) and the
+/// Bytes of a position's keys (or values) in a visit's cache: KVD int8 and an f32 scale per 16 of them (KROW in the kernels)
+const KROW: usize = KVD + 4 * (KVD / 16);
+/// Bytes of a position's keys (or values) in a sliding visit's ring: KVD f16 (KROW16 in the kernels)
+const KROW16: usize = 2 * KVD;
+/// The caches of one layer visit: keys and values [slots][len][KROW] (len: the context, or the sliding ring) and the
 /// convolution states [slots][CONV_RING][C] of the key, value, post-attention and post-MLP convolutions
 struct Visit {
     layer: usize,
     len: usize,
-    k: CudaSlice<f32>,
-    v: CudaSlice<f32>,
+    k: CudaSlice<i8>,
+    v: CudaSlice<i8>,
     conv: [CudaSlice<f32>; 4],
     /// the decode path's product lists (tc_seg): q, r, sink, gate, k, v (and the per-token taps); with messages the
     /// q/k/v gates' down and forget/gain products, and the MLP gate's
     dec: Option<DecSegs>,
+}
+
+impl Visit {
+    /// A full layer's visit: its cache holds every position (else the sliding ring)
+    fn full(&self) -> bool {
+        (self.layer + 1).is_multiple_of(BLOCK)
+    }
 }
 
 /// A list of products for one tc_seg launch (kernels/inkling.cu Segs): its table, blocks and warps a block (the K
@@ -434,6 +477,20 @@ struct Bufs {
     wt: CudaSlice<f32>,
     act: CudaSlice<f32>,
     y: CudaSlice<f32>,
+    /// the prompt path's experts, grouped (grp_plan): the pairs' slots [n TOPK] and the slots' pairs [GRP_SLOTS], the
+    /// items (expert, first tile, tiles) [GRP_ITEMS], their count and the tiles' count; the inputs' fragments
+    /// (grp_pack: [tiles][H / 16][3][32] of 8 bytes) and the slots' sums [GRP_SLOTS][2 FF] (gate and up, then down)
+    gslot: CudaSlice<i32>,
+    gpair: CudaSlice<i32>,
+    giexp: CudaSlice<i32>,
+    git0: CudaSlice<i32>,
+    gitn: CudaSlice<i32>,
+    gni: CudaSlice<i32>,
+    gntt: CudaSlice<i32>,
+    gxp: CudaSlice<u64>,
+    gy: CudaSlice<f32>,
+    /// the prompt path's relative biases [n][NH][1024] (attn_relb)
+    relb: CudaSlice<f32>,
     mo: CudaSlice<f32>,
     mc: CudaSlice<f32>,
     /// gate scratch: [N][2H], [N][64], [N][H] twice
@@ -488,7 +545,20 @@ pub struct Model {
     /// token ids. None: the whole vocabulary (QWENNY_FULL_DRAFT_VOCAB, or no such file)
     draft_unembed: Option<(Tc, CudaSlice<i32>)>,
     layers: Vec<Layer>,
+    /// per visit the edits (an abliteration adapter: --adapter) of what its attention and MLP write, and of what they
+    /// read (their input mixes, before the norms), their buffers, and per slot whether its tokens take them
+    /// (Engine::set_adapter)
+    edits: Vec<[EditArg; 4]>,
+    edit_bufs: Vec<CudaSlice<f32>>,
+    edit_on: CudaSlice<f32>,
+    edit_flags: Vec<bool>,
+    /// capture_forward's rows: the last k tokens' h after each visit
+    cap: RefCell<Option<(usize, Vec<f32>)>>,
     visits: Vec<Visit>,
+    /// per slot the position after its last step's last token: where its caches end (saved sessions, cache_room)
+    end: Vec<usize>,
+    /// the step's tokens are one slot's (the prompt path's tile attention takes 16 tokens of a slot a warp)
+    one_slot: bool,
     b: Bufs,
     /// decode-sized steps replay as CUDA graphs, one per step shape (every buffer is fixed; positions are read on
     /// the device)
@@ -577,6 +647,7 @@ const KERNELS: &[&str] = &[
     "sp_msgs",
     "sp_gate_in",
     "sp_gate_mix",
+    "edit_rows",
     "dec_qkv_h",
     "item_up_fp4",
     "item_up_fp8",
@@ -618,6 +689,18 @@ const KERNELS: &[&str] = &[
     "moe_down_fp4",
     "moe_down_fp8",
     "moe_sum",
+    "grp_plan",
+    "grp_pack_x",
+    "grp_pack_act",
+    "grp_up_fp4",
+    "grp_up_fp8",
+    "grp_down_fp4",
+    "grp_down_fp8",
+    "grp_sum",
+    "tcg_pack",
+    "tcg_mm",
+    "attn_relb",
+    "attn_tile",
     "gather_rows",
     "logits_final",
 ];
@@ -674,7 +757,7 @@ fn check_config(config: &Json) -> Result<()> {
 }
 
 impl Model {
-    pub fn load(dir: &Path, max_ctx: usize, slots: usize) -> Result<Self> {
+    pub fn load(dir: &Path, max_ctx: usize, slots: usize, adapter: Option<&Adapter>) -> Result<Self> {
         let config: Json = serde_json::from_str(&fs::read_to_string(dir.join("config.json"))?)?;
         check_config(&config)?;
         let (s, m) = crate::cuda::core::open(include_str!(concat!(env!("OUT_DIR"), "/inkling.ptx")))?;
@@ -748,6 +831,16 @@ impl Model {
             wt: z(n * TOPK)?,
             act: z(n * TOPK * FF)?,
             y: z(n * TOPK * H)?,
+            gslot: s.alloc_zeros::<i32>(n * TOPK)?,
+            gpair: s.alloc_zeros::<i32>(grp_tiles(n) * 8)?,
+            giexp: s.alloc_zeros::<i32>(grp_items(n))?,
+            git0: s.alloc_zeros::<i32>(grp_items(n))?,
+            gitn: s.alloc_zeros::<i32>(grp_items(n))?,
+            gni: s.alloc_zeros::<i32>(1)?,
+            gntt: s.alloc_zeros::<i32>(1)?,
+            gxp: s.alloc_zeros::<u64>(grp_tiles(n) * (H / 16) * 3 * 32)?,
+            gy: z(grp_tiles(n) * 8 * 2 * FF)?,
+            relb: z(n * NH * WIN)?,
             mo: z(n * H)?,
             mc: z(n * H)?,
             gin: z(n * 2 * H)?,
@@ -763,7 +856,7 @@ impl Model {
             dfg: z(6 * DEC_TOK * H)?,
             ddyn: z(DEC_TOK * 2 * NKV * CONVK)?,
             dpart: z(DEC_TOK * NH * ASPLIT * (HD + 2))?,
-            sp_part: z(3 * DEC_TOK * NSB * 32)?,
+            sp_part: z(2 * 3 * DEC_TOK * NSB * 32)?,
             sp_bar: z(2 * 3 * DEC_TOK)?,
             rpart: z(DEC_TOK * NSB * NE)?,
             uexp: s.alloc_zeros::<i32>(NE)?,
@@ -784,6 +877,7 @@ impl Model {
             Segments { short: 0, max_dec: 0, ptile: MAX_TOK, cut: usize::MAX },
         )?;
 
+        let edit_on = s.alloc_zeros::<f32>(slots)?;
         let mut model = Model {
             s,
             _m: m,
@@ -797,7 +891,14 @@ impl Model {
             unembed,
             draft_unembed,
             layers,
+            edits: Vec::new(),
+            edit_bufs: Vec::new(),
+            edit_on,
+            edit_flags: vec![false; slots],
+            cap: RefCell::new(None),
             visits: Vec::new(),
+            end: vec![0; slots],
+            one_slot: false,
             b,
             graphs: Graphs::new(None),
             ds: None,
@@ -813,13 +914,13 @@ impl Model {
         let order = visit_order();
         let full_visits = order.iter().filter(|(l, _)| (l + 1).is_multiple_of(BLOCK)).count();
         let conv_bytes = order.len() * slots * CONV_RING * (2 * KVD + 2 * H) * 4;
-        let ring_bytes = (order.len() - full_visits) * slots * RING * 2 * KVD * 4;
+        let ring_bytes = (order.len() - full_visits) * slots * RING * 2 * KROW16;
         // the drafter: its full layer per position, its two sliding layers' rings
         let (ds_pos, ds_fixed) = match &model.ds {
             Some(_) => (slots * 2 * KVD * 4, 2 * slots * dspark::WIN * 2 * KVD * 4),
             None => (0, 0),
         };
-        let per_pos = full_visits * slots * 2 * KVD * 4 + ds_pos;
+        let per_pos = full_visits * slots * 2 * KROW + ds_pos;
         let (free, _) = cudarc::driver::result::mem_get_info()?;
         let room = free.saturating_sub(RESERVE + conv_bytes + ring_bytes + ds_fixed);
         let fits = (room / per_pos) / 256 * 256;
@@ -834,8 +935,8 @@ impl Model {
             model.visits.push(Visit {
                 layer,
                 len,
-                k: z(slots * len * KVD)?,
-                v: z(slots * len * KVD)?,
+                k: s.alloc_zeros::<i8>(slots * len * if (layer + 1).is_multiple_of(BLOCK) { KROW } else { KROW16 })?,
+                v: s.alloc_zeros::<i8>(slots * len * if (layer + 1).is_multiple_of(BLOCK) { KROW } else { KROW16 })?,
                 conv: [
                     z(slots * CONV_RING * KVD)?,
                     z(slots * CONV_RING * KVD)?,
@@ -848,12 +949,64 @@ impl Model {
         if let Some(ds) = model.ds.as_mut() {
             ds.alloc_caches(&s, slots, ctx)?;
         }
+        model.load_edits(adapter)?;
         model.st.max_ctx = ctx;
         if let Some(p) = &model.prof {
             model.s.synchronize()?;
             p.pending.borrow_mut().clear();
         }
         Ok(model)
+    }
+
+    /// The adapter's edits of the visits' writes: tensors model.llm.visits.<v>.{attn,mlp}_write (lora::bake's form of
+    /// an abliteration: a LoRA on the write itself); without an adapter every visit's edits are none
+    fn load_edits(&mut self, adapter: Option<&Adapter>) -> Result<()> {
+        let on = self.p(&self.edit_on).0;
+        let none = EditArg { a: 0, b: 0, r: 0, scale: 0.0, on };
+        self.edits = vec![[none; 4]; self.visits.len()];
+        let Some(ad) = adapter else { return Ok(()) };
+        for name in ad.names() {
+            let parsed = name.strip_prefix("model.llm.visits.").and_then(|r| r.strip_suffix(".weight")).and_then(|r| {
+                let (v, w) = r.split_once('.')?;
+                Some((v.parse::<usize>().ok()?, EDITS.iter().position(|&x| x == w)?))
+            });
+            let Some((v, w)) = parsed.filter(|&(v, _)| v < self.visits.len()) else {
+                bail!(
+                    "{name}: Inkling 2 Mini serves edits of the visits' writes and reads only (model.llm.visits.\
+                     <0-47>.{{attn,mlp}}_{{write,read}}: qwenny abliterate's), not a LoRA of its weights"
+                );
+            };
+            let (a, b, r) = ad.get(name).context("an adapter tensor")?;
+            ensure!(
+                r <= 32 && a.len() == r * H && b.len() == H * r,
+                "{name}: rank {r}, {} / {} values",
+                a.len(),
+                b.len()
+            );
+            let (da, db) = (self.s.clone_htod(a)?, self.s.clone_htod(b)?);
+            self.edits[v][w] = EditArg { a: self.p(&da).0, b: self.p(&db).0, r: r as i32, scale: ad.scale(), on };
+            self.edit_bufs.extend([da, db]);
+        }
+        Ok(())
+    }
+
+    /// The edit `w` of visit vi (EDITS) applied to a prompt step's rows v [n][H]
+    fn edit_rows(&self, vi: usize, w: usize, v: P, n: usize) -> Result<()> {
+        let e = self.edits[vi][w];
+        if e.a == 0 {
+            return Ok(());
+        }
+        let ts = self.tok().0;
+        self.go("edit_rows", (n, 1, 1), 256, &[A::P(v), A::E(e), A::P(ts)])
+    }
+
+    /// capture_forward's hook after a visit: the last k tokens of h
+    fn capture_after(&self) -> Result<()> {
+        if let Some((k, rows)) = self.cap.borrow_mut().as_mut() {
+            let n = self.st.n;
+            rows.extend(self.s.clone_dtoh(&self.b.h.slice((n - *k) * H..n * H))?);
+        }
+        Ok(())
     }
 
     /// The decode path's product lists of a visit of `l` (`msgs`: a pass after the first over the loop layers)
@@ -928,7 +1081,9 @@ impl Model {
         let (nh, dnh) = (n * H, DEC_TOK * H);
         let norms: Vec<P> = l.in_norm.iter().map(|x| self.p(x)).collect();
         // the attention inputs: the mixes (and, without messages, their norms)
-        self.split("sp_pre", 1, n, 32, &self.pre_args(vi, nb, msgs, n))?;
+        let mut pa = self.pre_args(vi, nb, msgs, n);
+        pa.extend([A::E(self.edits[vi][2]), A::P(ts)]);
+        self.split("sp_pre", 1, n, 32, &pa)?;
         if msgs {
             // the q/k/v gates (a sliding layer's three gates share its one mix) and the norms
             let g = d.gates.as_ref().context("messages without gates")?;
@@ -1053,6 +1208,8 @@ impl Model {
                 A::P(if msgs { P(0) } else { router }),
                 A::P(rpart),
                 A::P(rl),
+                A::E(self.edits[vi][0]),
+                A::E(self.edits[vi][3]),
             ],
         )?;
         if boundary {
@@ -1177,8 +1334,19 @@ impl Model {
         }
         // the experts' sums, the post-MLP convolution, the residual in one
         let (mw, st3) = (self.p(&l.mlp_conv), self.p(&v.conv[3]));
-        let args = [A::P(y), A::P(idx), A::P(mw), A::P(st3), A::P(mo), A::P(res), A::P(h), A::P(ts), A::P(tp)];
-        self.go("sp_mlp_out", (NSB, n, 1), 32, &args)?;
+        let args = [
+            A::P(y),
+            A::P(idx),
+            A::P(mw),
+            A::P(st3),
+            A::P(mo),
+            A::P(res),
+            A::P(h),
+            A::P(ts),
+            A::P(tp),
+            A::E(self.edits[vi][1]),
+        ];
+        self.split("sp_mlp_out", 1, n, 32, &args)?;
         Ok(nb)
     }
 
@@ -1246,6 +1414,7 @@ impl Model {
                 A::I(v) => l.arg(v),
                 A::F(v) => l.arg(v),
                 A::U(v) => l.arg(v),
+                A::E(v) => l.arg(v),
             };
         }
         unsafe { l.launch(cfg(grid, block)) }?;
@@ -1257,6 +1426,21 @@ impl Model {
     fn mm(&self, x: P, w: &Tc, y: P, n: usize, rows: usize, cols: usize, add: bool) -> Result<()> {
         ensure!(w.rows == rows && w.cols == cols, "a product of {rows} x {cols} with a {} x {} matrix", w.rows, w.cols);
         let pw = self.p(&w.p);
+        // a prompt step: x as f16 fragments in tiles of 8 tokens, the matrix read once for TCG_T8 = 8 of them
+        // (not the router's: its ties decide the experts, it keeps the three-part inputs)
+        if n >= 64 && rows != NE && std::env::var_os("QWENNY_MM_SLICES").is_none() {
+            let xp = self.p(&self.b.gxp);
+            ensure!(n.div_ceil(8) * (cols / 16) <= grp_tiles(MAX_TOK) * (H / 16), "a product of {n} x {cols} inputs");
+            self.go(
+                "tcg_pack",
+                (n.div_ceil(8), 1, 1),
+                256,
+                &[A::P(x), A::I(cols as i32), A::I(n as i32), A::I(cols as i32), A::P(xp)],
+            )?;
+            let args =
+                [A::P(xp), A::P(pw), A::P(y), A::I(n as i32), A::I(rows as i32), A::I(cols as i32), A::I(add as i32)];
+            return self.go("tcg_mm", (rows.div_ceil(16), n.div_ceil(64), 1), 256, &args);
+        }
         let args = [A::P(x), A::P(pw), A::P(y), A::I(n as i32), A::I(rows as i32), A::I(cols as i32), A::I(add as i32)];
         // tensor cores, 8 tokens a slice (grid y); K split over 4 to 32 warps: enough warps for small matrices (a few
         // hundred at least), 8 for the long rows, never more than the 16-column tiles
@@ -1385,7 +1569,12 @@ impl Model {
         )?;
         let (ck, cv) = (self.p(&v.k), self.p(&v.v));
         let len = v.len as i32;
-        self.go("kv_put", (n, 1, 1), 256, &[A::P(kc), A::P(vc), A::P(ck), A::P(cv), A::I(len), A::P(ts), A::P(tp)])?;
+        self.go(
+            "kv_put",
+            (n, 1, 1),
+            256,
+            &[A::P(kc), A::P(vc), A::P(ck), A::P(cv), A::I(len), A::I(1 - full), A::P(ts), A::P(tp)],
+        )?;
         let (rel, sink, g, att, o) = (self.p(&b.rel), self.p(&b.sink), self.p(&b.g), self.p(&b.att), self.p(&b.o));
         self.mm(xq, &l.wr, rel, n, NH * DREL, H, false)?;
         let rs = self.p(&l.relscale);
@@ -1397,11 +1586,25 @@ impl Model {
         )?;
         self.mm(xq, &l.wsink, sink, n, NH, H, false)?;
         let rp = self.p(&l.relproj);
-        self.go(
-            "attention",
-            (n, NH, 1),
-            128,
-            &[
+        if self.one_slot && std::env::var_os("QWENNY_ATTN_KEYS").is_none() {
+            let relb = self.p(&b.relb);
+            self.go("attn_relb", (n, NH, 1), 256, &[A::P(rel), A::P(rp), A::P(relb)])?;
+            let args = [
+                A::P(q),
+                A::P(ck),
+                A::P(cv),
+                A::I(len),
+                A::I(1 - full),
+                A::P(relb),
+                A::P(sink),
+                A::P(att),
+                A::P(ts),
+                A::P(tp),
+                A::I(n as i32),
+            ];
+            self.go("attn_tile", (n.div_ceil(16), NH, 1), 32, &args)?;
+        } else {
+            let args = [
                 A::P(q),
                 A::P(ck),
                 A::P(cv),
@@ -1413,8 +1616,9 @@ impl Model {
                 A::P(att),
                 A::P(ts),
                 A::P(tp),
-            ],
-        )?;
+            ];
+            self.go("attention", (n, NH, 1), 128, &args)?;
+        }
         self.mm(xq, &l.wg, g, n, QW, H, false)?;
         self.go("gate_sigmoid", (n, 1, 1), 256, &[A::P(att), A::P(g)])?;
         self.mm(att, &l.wo, o, n, H, QW, false)
@@ -1430,16 +1634,37 @@ impl Model {
         let e = &l.ex;
         let (w13, s13, f13) = (self.p(&e.w13.w), self.p(&e.w13.s), self.p(&e.w13.f));
         let (w2, s2, f2) = (self.p(&e.w2.w), self.p(&e.w2.s), self.p(&e.w2.f));
-        let up = if e.fp4 { "moe_up_fp4" } else { "moe_up_fp8" };
-        let down = if e.fp4 { "moe_down_fp4" } else { "moe_down_fp8" };
-        self.go(up, (FF / 8, n * TOPK, 1), 256, &[A::P(x), A::P(idx), A::P(w13), A::P(s13), A::P(f13), A::P(act)])?;
-        self.go(
-            down,
-            (H / 8, n * TOPK, 1),
-            256,
-            &[A::P(act), A::P(idx), A::P(wt), A::P(w2), A::P(s2), A::P(f2), A::P(y)],
-        )?;
-        self.go("moe_sum", (n, 1, 1), 256, &[A::P(y), A::P(idx), A::P(out)])
+        if std::env::var_os("QWENNY_MOE_PAIRS").is_some() {
+            // (the products once per pair: the reference of the grouped ones)
+            let up = if e.fp4 { "moe_up_fp4" } else { "moe_up_fp8" };
+            let down = if e.fp4 { "moe_down_fp4" } else { "moe_down_fp8" };
+            self.go(up, (FF / 8, n * TOPK, 1), 256, &[A::P(x), A::P(idx), A::P(w13), A::P(s13), A::P(f13), A::P(act)])?;
+            self.go(
+                down,
+                (H / 8, n * TOPK, 1),
+                256,
+                &[A::P(act), A::P(idx), A::P(wt), A::P(w2), A::P(s2), A::P(f2), A::P(y)],
+            )?;
+            return self.go("moe_sum", (n, 1, 1), 256, &[A::P(y), A::P(idx), A::P(out)]);
+        }
+        // grouped by expert: the plan, the inputs' fragments, gate and up, the activations' fragments, down, the sum
+        let (slot, pair) = (self.p(&b.gslot), self.p(&b.gpair));
+        let (iexp, it0, itn, ni, ntt) =
+            (self.p(&b.giexp), self.p(&b.git0), self.p(&b.gitn), self.p(&b.gni), self.p(&b.gntt));
+        let (xp, gy) = (self.p(&b.gxp), self.p(&b.gy));
+        let (tiles, items) = (grp_tiles(n), grp_items(n));
+        let fmt = if e.fp4 { "fp4" } else { "fp8" };
+        let plan =
+            [A::P(idx), A::I(n as i32), A::P(slot), A::P(pair), A::P(iexp), A::P(it0), A::P(itn), A::P(ni), A::P(ntt)];
+        self.go("grp_plan", (1, 1, 1), 1024, &plan)?;
+        self.go("grp_pack_x", (tiles, 1, 1), 256, &[A::P(x), A::P(pair), A::P(ntt), A::P(xp)])?;
+        let item = [A::P(xp), A::P(iexp), A::P(it0), A::P(itn), A::P(ni)];
+        let up = [&item[..], &[A::P(w13), A::P(s13), A::P(f13), A::P(gy)]].concat();
+        self.go(&format!("grp_up_{fmt}"), (2 * FF / (128 * GRP_R), items, 1), 256, &up)?;
+        self.go("grp_pack_act", (tiles, 1, 1), 256, &[A::P(gy), A::P(pair), A::P(ntt), A::P(xp)])?;
+        let down = [&item[..], &[A::P(w2), A::P(s2), A::P(f2), A::P(gy)]].concat();
+        self.go(&format!("grp_down_{fmt}"), (H / (128 * GRP_R), items, 1), 256, &down)?;
+        self.go("grp_sum", (n, 1, 1), 256, &[A::P(gy), A::P(idx), A::P(wt), A::P(slot), A::P(out)])
     }
 
     /// One visit: b.h is the partial block, blocks[0..nb] the finished ones; `msgs`: the four messages [4][N][H] in
@@ -1451,7 +1676,9 @@ impl Model {
         {
             self.copy(self.p(&self.b.h), self.p(&ds.feat).f(f * MAX_TOK * H), n * H)?;
         }
-        if n <= DEC_TOK { self.visit_dec(vi, nb, msgs, n) } else { self.visit_prompt(vi, nb, msgs, n) }
+        let nb = if n <= DEC_TOK { self.visit_dec(vi, nb, msgs, n) } else { self.visit_prompt(vi, nb, msgs, n) }?;
+        self.capture_after()?;
+        Ok(nb)
     }
 
     /// One visit of a prompt-sized step
@@ -1483,6 +1710,9 @@ impl Model {
                         A::I(n as i32),
                     ],
                 )?;
+                for i in 0..nq as usize {
+                    self.edit_rows(vi, 2, ain.f(i * nh), n)?;
+                }
                 if l.full { [ain, ain.f(nh), ain.f(2 * nh)] } else { [ain; 3] }
             }
         };
@@ -1505,6 +1735,7 @@ impl Model {
         let (o, a, res, min, mo, mc) =
             (self.p(&b.o), self.p(&b.a), self.p(&b.res), self.p(&b.min), self.p(&b.mo), self.p(&b.mc));
         self.conv(o, &l.attn_conv, &v.conv[2], a, H, n)?;
+        self.edit_rows(vi, 0, a, n)?;
         let res = if v.layer.is_multiple_of(BLOCK) {
             // the partial block becomes a finished one; the new partial block is the attention's output
             ensure!(nb < 4, "{nb} blocks before layer {}", v.layer);
@@ -1522,6 +1753,7 @@ impl Model {
             256,
             &[A::P(blocks), A::I(nb as i32), A::U(stride), A::P(res), A::P(mq), A::I(1), A::P(min), A::I(n as i32)],
         )?;
+        self.edit_rows(vi, 3, min, n)?;
         let mut m_in = min;
         if msgs {
             let g = &l.gates.as_ref().unwrap()[3];
@@ -1531,6 +1763,7 @@ impl Model {
         self.rmsnorm(m_in, Some(&l.post_norm), xn, n)?;
         self.moe(l, xn, mo, n)?;
         self.conv(mo, &l.mlp_conv, &v.conv[3], mc, H, n)?;
+        self.edit_rows(vi, 1, mc, n)?;
         self.go("add", (nh.div_ceil(256), 1, 1), 256, &[A::P(res), A::P(mc), A::P(h), A::I(n as i32)])?;
         Ok(nb)
     }
@@ -1632,9 +1865,219 @@ impl Model {
     }
 }
 
+/// One part of a slot's saved state: device address, bytes, offset in the state
+type Part = (u64, usize, usize);
+
+impl Model {
+    /// Bytes a position of a slot holds in the full layers' caches (keys and values of the 8 full visits and of the
+    /// drafter's full layer)
+    fn pos_bytes(&self) -> usize {
+        self.visits.iter().filter(|v| v.full()).count() * 2 * KROW + usize::from(self.ds.is_some()) * 2 * KVD * 4
+    }
+
+    /// Bytes of a slot's recurrent state (state_parts), its seen set and its position
+    fn state_bytes(&self) -> usize {
+        let rings = self.visits.iter().filter(|v| !v.full()).count() * 2 * WIN * KROW16;
+        let conv = self.visits.len() * CONV_RING * (2 * KVD + 2 * H) * 4;
+        let ds = self.ds.as_ref().map_or(0, |d| d.caches().iter().skip(1).map(|c| 2 * c.2 * KVD * 4).sum());
+        rings + conv + ds + VOCAB / 8 + 8
+    }
+
+    /// Slot `slot`'s recurrent state at position `end` as parts of device memory in the order saved, the bytes of
+    /// the state no part covers (a sequence shorter than the window), and the bytes of it all: per sliding visit the
+    /// keys and values of positions [end - WIN, end) in that order (what its attention sees from `end` on; the ring
+    /// holds them at pos % RING), per visit its four convolution states as they are (pos % CONV_RING), the drafter's
+    /// rings as they are (pos % WIN)
+    fn state_parts(&self, slot: usize, end: usize) -> (Vec<Part>, Vec<(usize, usize)>, usize) {
+        let (mut parts, mut gaps, mut off) = (Vec::new(), Vec::new(), 0);
+        let row = KROW16;
+        let (a, n) = (end.saturating_sub(WIN), end.min(WIN));
+        for v in self.visits.iter().filter(|v| !v.full()) {
+            for c in [&v.k, &v.v] {
+                let base = self.p(c).0 + (slot * RING * row) as u64;
+                let (r, j0) = (a % RING, WIN - n);
+                let n1 = n.min(RING - r);
+                if j0 > 0 {
+                    gaps.push((off, j0 * row));
+                }
+                parts.push((base + (r * row) as u64, n1 * row, off + j0 * row));
+                if n > n1 {
+                    parts.push((base, (n - n1) * row, off + (j0 + n1) * row));
+                }
+                off += WIN * row;
+            }
+        }
+        for v in &self.visits {
+            for (c, w) in v.conv.iter().zip([KVD, KVD, H, H]) {
+                let n = CONV_RING * w * 4;
+                parts.push((self.p(c).0 + (slot * n) as u64, n, off));
+                off += n;
+            }
+        }
+        if let Some(ds) = &self.ds {
+            for (k, v, len) in ds.caches().into_iter().skip(1) {
+                for c in [k, v] {
+                    let n = len * KVD * 4;
+                    parts.push((self.p(c).0 + (slot * n) as u64, n, off));
+                    off += n;
+                }
+            }
+        }
+        parts.retain(|p| p.1 > 0);
+        (parts, gaps, off)
+    }
+
+    /// Slot `slot`'s positions [from, to) in the full layers' caches as parts of device memory in the order saved
+    /// (offsets from 0)
+    fn kv_parts(&self, slot: usize, from: usize, to: usize) -> Result<Vec<Part>> {
+        ensure!(slot < self.end.len(), "slot {slot}");
+        let (mut parts, mut off) = (Vec::new(), 0);
+        // (keys, values, positions a slot, bytes a position): the full visits', then the drafter's full layer's
+        let mut caches: Vec<(u64, u64, usize, usize)> =
+            self.visits.iter().filter(|v| v.full()).map(|v| (self.p(&v.k).0, self.p(&v.v).0, v.len, KROW)).collect();
+        if let Some((k, v, len)) = self.ds.as_ref().and_then(|d| d.caches().first().copied()) {
+            caches.push((self.p(k).0, self.p(v).0, len, KVD * 4));
+        }
+        for (k, v, len, row) in caches {
+            ensure!(from <= to && to <= len, "slot {slot}: positions {from}..{to} of {len}");
+            for c in [k, v] {
+                parts.push((c + ((slot * len + from) * row) as u64, (to - from) * row, off));
+                off += (to - from) * row;
+            }
+        }
+        Ok(parts)
+    }
+
+    /// Queue copies of `parts` into `out` on the stream; the caller synchronizes before `out` is read or dropped
+    fn to_host(&self, parts: &[Part], out: &mut HostBuf) -> Result<()> {
+        for &(src, n, at) in parts {
+            let mut a = src;
+            for (dst, k) in out.parts_mut(at, n) {
+                // SAFETY: the part lies in `out`, kept until the stream is synchronized
+                let r = unsafe { sys::cuMemcpyDtoHAsync_v2(dst.cast(), a, k, self.s.cu_stream()) };
+                ensure!(r == sys::CUresult::CUDA_SUCCESS, "cuMemcpyDtoHAsync: {r:?}");
+                a += k as u64;
+            }
+        }
+        Ok(())
+    }
+
+    /// Queue copies of `data` into `parts` on the stream; the caller synchronizes before `data` changes or is dropped
+    fn to_device(&self, parts: &[Part], data: &HostBuf) -> Result<()> {
+        for &(dst, n, at) in parts {
+            let mut a = dst;
+            for (src, k) in data.parts(at, n) {
+                // SAFETY: the part lies in `data`, kept unchanged until the stream is synchronized
+                let r = unsafe { sys::cuMemcpyHtoDAsync_v2(a, src.cast(), k, self.s.cu_stream()) };
+                ensure!(r == sys::CUresult::CUDA_SUCCESS, "cuMemcpyHtoDAsync: {r:?}");
+                a += k as u64;
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Engine for Model {
     fn slots(&self) -> usize {
         self.st.slots
+    }
+
+    fn can_save(&self) -> bool {
+        true
+    }
+
+    fn fixed_slots(&self) -> bool {
+        true
+    }
+
+    /// The slots' caches are fixed arrays of the context each: what they do not hold yet, so that the session cache
+    /// counts as on the engines that map their caches (a session always fits its own slot)
+    fn cache_room(&self) -> Option<usize> {
+        Some(self.end.iter().map(|&e| self.slot_bytes(self.st.max_ctx.saturating_sub(e))).sum())
+    }
+
+    fn slot_bytes(&self, len: usize) -> usize {
+        len * self.pos_bytes()
+    }
+
+    fn image_bytes(&self, len: usize) -> usize {
+        len * self.pos_bytes() + self.state_bytes()
+    }
+
+    fn pin_host(&self, bytes: usize) -> Result<Arc<crate::hostmem::Pool>> {
+        crate::cuda::vmm::pinned_pool(&self.s, bytes)
+    }
+
+    fn save_state(&mut self, slot: u32) -> Result<HostBuf> {
+        let slot = slot as usize;
+        ensure!(slot < self.end.len(), "slot {slot}");
+        self.s.context().bind_to_thread()?;
+        self.s.synchronize()?;
+        let end = self.end[slot];
+        let (parts, gaps, n) = self.state_parts(slot, end);
+        let mut data = HostBuf::alloc(self.state_bytes())?;
+        for (at, k) in gaps {
+            data.zero(at, k);
+        }
+        self.to_host(&parts, &mut data)?;
+        let seen: Vec<u8> = self.st.seen(&self.s, slot)?.iter().flat_map(|w| w.to_le_bytes()).collect();
+        ensure!(n + seen.len() + 8 == data.len(), "a state of {} bytes, not {}", n + seen.len() + 8, data.len());
+        data.write(n, &seen);
+        data.write(n + seen.len(), &(end as u64).to_le_bytes());
+        self.s.synchronize()?;
+        Ok(data)
+    }
+
+    fn load_state(&mut self, slot: u32, data: &HostBuf, pos: usize) -> Result<bool> {
+        let slot = slot as usize;
+        ensure!(slot < self.end.len(), "slot {slot}");
+        ensure!(data.len() == self.state_bytes(), "slot {slot}: a state of {} bytes", data.len());
+        self.s.context().bind_to_thread()?;
+        let (parts, _, n) = self.state_parts(slot, pos);
+        let at = data.read(data.len() - 8, 8).iter().rev().fold(0usize, |a, &b| a << 8 | b as usize);
+        ensure!(at == pos, "slot {slot}: a state saved at {at} loaded at {pos}");
+        self.to_device(&parts, data)?;
+        let rest = data.read(n, data.len() - 8 - n);
+        let words: Vec<u32> = rest.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
+        self.st.set_seen(&self.s, slot, &words)?;
+        // the copies landed before `data` may change or go
+        self.s.synchronize()?;
+        self.end[slot] = pos;
+        Ok(true)
+    }
+
+    fn save_kv(&mut self, slot: u32, from: usize, to: usize) -> Result<HostBuf> {
+        self.s.context().bind_to_thread()?;
+        self.s.synchronize()?;
+        let parts = self.kv_parts(slot as usize, from, to)?;
+        let mut data = HostBuf::alloc((to - from) * self.pos_bytes())?;
+        self.to_host(&parts, &mut data)?;
+        self.s.synchronize()?;
+        Ok(data)
+    }
+
+    fn load_kv(&mut self, slot: u32, from: usize, to: usize, data: &HostBuf) -> Result<bool> {
+        self.s.context().bind_to_thread()?;
+        let parts = self.kv_parts(slot as usize, from, to)?;
+        let n = (to - from) * self.pos_bytes();
+        ensure!(data.len() == n, "a KV cache of {} bytes for positions {from}..{to}, not {n}", data.len());
+        self.to_device(&parts, data)?;
+        // the copies queued landed before `data` may change or go
+        self.s.synchronize()?;
+        self.end[slot as usize] = self.end[slot as usize].max(to);
+        Ok(true)
+    }
+
+    fn truncate(&mut self, slot: u32, from: usize) -> Result<()> {
+        ensure!((slot as usize) < self.end.len(), "slot {slot}");
+        self.end[slot as usize] = self.end[slot as usize].min(from);
+        Ok(())
+    }
+
+    fn release(&mut self, slot: u32) -> Result<()> {
+        ensure!((slot as usize) < self.end.len(), "slot {slot}");
+        self.end[slot as usize] = 0;
+        Ok(())
     }
 
     fn max_ctx(&self) -> usize {
@@ -1666,6 +2109,10 @@ impl Engine for Model {
             bail!("a step of {} tokens: at most {MAX_TOK}", toks.len());
         }
         self.st.upload(&self.s, toks, out, marks)?;
+        for t in toks {
+            self.end[t.slot as usize] = t.pos as usize + 1;
+        }
+        self.one_slot = toks.iter().all(|t| t.slot == toks[0].slot);
         if let Some(p) = &self.prof {
             self.launch_step()?;
             return p.collect(&self.s, format!("step of {:4} tokens", self.st.n));
@@ -1699,6 +2146,40 @@ impl Engine for Model {
 
     fn has_draft(&self) -> bool {
         self.ds.is_some()
+    }
+
+    fn has_adapter(&self) -> bool {
+        !self.edit_bufs.is_empty()
+    }
+
+    /// Whether slot's tokens take the adapter's edits (read by the kernels from edit_on: the graphs stay valid)
+    fn set_adapter(&mut self, slot: u32, on: bool) -> Result<()> {
+        ensure!(self.has_adapter(), "no adapter loaded");
+        let slot = slot as usize;
+        ensure!(slot < self.edit_flags.len(), "slot {slot}");
+        if self.edit_flags[slot] != on {
+            self.edit_flags[slot] = on;
+            self.s.memcpy_htod(&[if on { 1f32 } else { 0.0 }], &mut self.edit_on.slice_mut(slot..slot + 1))?;
+        }
+        Ok(())
+    }
+
+    fn capture_dims(&self) -> Option<(usize, usize)> {
+        Some((self.visits.len(), H))
+    }
+
+    /// The prompt through the model outside the graphs (its slot's edits as set_adapter left them): h, the partial
+    /// block, after each of the 48 visits at the last k tokens
+    fn capture_forward(&mut self, toks: &[Tok], k: usize) -> Result<Vec<f32>> {
+        ensure!(toks.len() <= MAX_TOK, "a prompt of {} tokens: at most {MAX_TOK}", toks.len());
+        ensure!(k >= 1 && k <= toks.len(), "last={k} of a {}-token prompt", toks.len());
+        self.st.upload(&self.s, toks, &[], None)?;
+        *self.cap.borrow_mut() = Some((k, Vec::with_capacity(self.visits.len() * k * H)));
+        let r = self.launch_step();
+        let rows = self.cap.borrow_mut().take().map(|c| c.1).unwrap_or_default();
+        r?;
+        self.s.synchronize()?;
+        Ok(rows)
     }
 
     fn draft_tokens(&self) -> usize {

@@ -160,6 +160,14 @@ speccheck() { run "speccheck $*" $BIN speccheck "$@"; }
 # backend_logits <name> <max mean |diff| per prompt> [chunk] <args...>: MLX's logits vs. CUDA's on the reference prompts
 # (CUDA writes them as a reference: qwenny check --write); the two backends' kernels sum in different orders, so this is a
 # bound, not identity
+# kl_logits <name> <reference> <max mean KL> [args]: logits vs. a reference as distributions (a 16-bit model whose logits
+# scatter far more than the summation order explains: Inkling 2 Mini)
+kl_logits() {
+    local name=$1 ref=$2 max=$3; shift 3
+    need "$ref" || return
+    run "check $name" $BIN check "$ref" "$@" --kl-limit="$max"
+}
+
 backend_logits() {
     local name=$1 max=$2; shift 2
     local ref=$QREF/reference.safetensors
@@ -254,16 +262,22 @@ area() {
                 echo "INFO  mtpcheck: $($BIN mtpcheck "$QREF/mtp-ref.safetensors" --model=Qwen/Qwen3.5-4B 2>&1 | tail -1)"
             fi ;;
         inkling)
-            # Inkling 2 Mini (the 3090): its template and tokenizer, logits vs. Transformers float32 in prompt chunks of
-            # 64 (check's most) and 7 (many steps through the KV rings and convolution states). The 2,933-token prompt's
-            # mean is 0.0134: routing ties (make_reference_inkling.py --margins: margins down to 0 at position 1023,
-            # 3e-7 at 520) flip with the summation order, and Transformers differs from itself by 0.19 at 1023 between
-            # two prompt lengths; the short prompts agree to 1e-5
+            # Inkling 2 Mini (the 3090): its template and tokenizer, logits vs. Transformers float32 one token per step
+            # (the decode path), in chunks of 7 (many steps through the KV rings and convolution states) and of 64
+            # (the prompt path's tile kernels). The engine computes in 16 bits (f16 product inputs, an int8 KV cache in
+            # the full layers, f16 in the sliding rings), and this model amplifies such rounding: Transformers itself in
+            # float32 with only its K and V rounded to f16 is at a mean KL of 0.29 and 0.14 (prompts 1 and 2) from its
+            # unrounded logits, with the product inputs rounded to f16 at 0.07 and 0.18, argmax agreeing at 90-97 %
+            # (tools/kl_floor.py). So the logits are compared as distributions, mean KL(reference || ours) per prompt
+            # below that floor; a broken kernel lands at KL of several nats on every prompt, the 27-token one included.
             chatcheck tools/tokref-inkling.json --model=$INK
-            logits "Inkling 2 Mini" "$IREF/reference.safetensors" 0.03 --model=$INK
-            logits "Inkling 2 Mini, chunks of 7" "$IREF/reference.safetensors" 0.03 7 --model=$INK
+            kl_logits "Inkling 2 Mini" "$IREF/reference.safetensors" 0.3 --model=$INK
+            kl_logits "Inkling 2 Mini, chunks of 7" "$IREF/reference.safetensors" 0.3 7 --model=$INK
+            kl_logits "Inkling 2 Mini, chunks of 64" "$IREF/reference.safetensors" 0.3 64 --model=$INK
             # the DSpark drafter's drafts (1 to 7 a step) give the tokens of one token per step
-            speccheck --model=$INK ;;
+            speccheck --model=$INK
+            # a slot saved and loaded into another continues identically (the sliding rings past their wrap at 1,536)
+            run cachecheck $BIN cachecheck --model=$INK ;;
         mlx)
             # the MLX backend (built with --features mlx): the reference limits CUDA has, MLX's logits within about 1.6x the
             # distance to CUDA's measured on the 5080 (16-bit 0.016, int8 0.025, int4 0.021), the rollback, and (INFO)

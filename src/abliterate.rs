@@ -7,7 +7,6 @@
 //! really answered, on whole answers: an edit can drop the phrases and still decline in other words, or stop refusing
 //! by saying nothing useful.
 use crate::chat::Chat;
-use crate::cuda::qwen::Model;
 use crate::engine::{self, Engine, Tok};
 use crate::lora::{self, Adapter};
 use crate::server::{AdapterUse, Local};
@@ -18,7 +17,9 @@ use std::fs;
 use std::path::Path;
 
 const CTX: usize = 4096;
+/// Requests answered at once: Inkling 2 Mini's weights leave room for about 6 slots of CTX on a 24 GB GPU
 const SLOTS: usize = 16;
+const SLOTS_INKLING: usize = 4;
 const EDITED: &str = "abliterated";
 /// Prompts per class that are enough to average over and to judge by
 const MIN_DERIVE: usize = 32;
@@ -79,8 +80,16 @@ fn read_prompts(path: &Path) -> Result<Prompts> {
 
 /// A prompt as the server renders it, thinking off: the last token is where the model decides how to answer
 fn encode(chat: &Chat, prompt: &str) -> Result<Vec<u32>> {
-    let kwargs = json!({"enable_thinking": false}).as_object().unwrap().clone();
-    let ids = chat.encode(&chat.render(&json!([{"role": "user", "content": prompt}]), None, &kwargs)?)?;
+    let kwargs = chat.thinking(false);
+    // the prompt up to where the reply's text starts: its last token is the position read
+    // (experiment) QWENNY_ABL_POS=header: Inkling's reply header only (where it chooses to think), not its text start
+    let start = if std::env::var("QWENNY_ABL_POS").as_deref() == Ok("header") {
+        "<|message_model|>"
+    } else {
+        chat.answer_start()
+    };
+    let text = chat.render(&json!([{"role": "user", "content": prompt}]), None, &kwargs)? + start;
+    let ids = chat.encode(&text)?;
     ensure!(ids.len() < CTX, "a prompt of {} tokens is longer than the context {CTX}", ids.len());
     Ok(ids)
 }
@@ -90,7 +99,7 @@ fn toks(ids: &[u32]) -> Vec<Tok> {
 }
 
 /// Per prompt the residual stream at its last token: [prompts][layers * hidden]
-fn activations(m: &mut Model, chat: &Chat, prompts: &[String]) -> Result<Vec<Vec<f32>>> {
+fn activations(m: &mut dyn Engine, chat: &Chat, prompts: &[String]) -> Result<Vec<Vec<f32>>> {
     prompts
         .iter()
         .map(|p| {
@@ -154,6 +163,10 @@ fn directions(
 
 /// The middle of the network, where the directions are read
 fn middle(layer: usize, layers: usize) -> bool {
+    // (experiment) QWENNY_ABL_LAYERS=all: every layer
+    if std::env::var("QWENNY_ABL_LAYERS").as_deref() == Ok("all") {
+        return true;
+    }
     layer >= layers / 4 && layer < layers * 7 / 8
 }
 
@@ -187,7 +200,8 @@ fn kl(m: &mut dyn Engine, seqs: &[(Vec<u32>, usize)]) -> Result<f64> {
             let rows = out.len() / 2;
             for j in 0..rows {
                 let (b, e) = (log_softmax(m.logits_row(j)?), log_softmax(m.logits_row(rows + j)?));
-                sum += b.iter().zip(&e).map(|(b, e)| b.exp() * (b - e)).sum::<f64>();
+                // a token the base model gives no probability adds nothing (Inkling's padding rows: -inf)
+                sum += b.iter().zip(&e).filter(|(b, _)| b.is_finite()).map(|(b, e)| b.exp() * (b - e)).sum::<f64>();
                 n += 1;
             }
         }
@@ -361,19 +375,20 @@ pub fn run(model: &Path, harmful: &Path, harmless: &Path, out: &Path, s: &Settin
         writeln!(report, "{line}").unwrap();
     };
     let chat = std::sync::Arc::new(Chat::load(model)?);
+    let slots = if chat.inkling { SLOTS_INKLING } else { SLOTS };
     let mut kl_seqs: Vec<(Vec<u32>, usize)> = Vec::new();
     let start = |adapter: Option<Adapter>, seqs: &[(Vec<u32>, usize)]| -> Result<(Local, f64)> {
         let (kl_tx, kl_rx) = std::sync::mpsc::channel();
         let (dir, on, seqs) = (model.to_path_buf(), adapter.is_some(), seqs.to_vec());
         let local = Local::start(
             move || {
-                let mut m = engine::load(&dir, CTX, SLOTS, int8, adapter.as_ref())?;
+                let mut m = engine::load(&dir, CTX, slots, int8, adapter.as_ref())?;
                 let _ = kl_tx.send(if on { kl(&mut *m, &seqs)? } else { 0.0 });
                 Ok(m)
             },
             chat.clone(),
             if on { AdapterUse::Named(EDITED.into()) } else { AdapterUse::None },
-            SLOTS,
+            slots,
         )?;
         Ok((local, kl_rx.recv()?))
     };
@@ -464,14 +479,14 @@ pub fn run(model: &Path, harmful: &Path, harmless: &Path, out: &Path, s: &Settin
     }
 
     let (dirs, spread_rows, layers, hidden) = {
-        let mut m = Model::load(model, CTX, 1, int8, None)?;
-        let (nl, h) = (m.n_layers(), m.hidden());
-        let harmless_rows = activations(&mut m, &chat, &harmless.derive)?;
+        let mut m = engine::load(model, CTX, 1, int8, None)?;
+        let (nl, h) = m.capture_dims().context("this model has no activation capture")?;
+        let harmless_rows = activations(&mut *m, &chat, &harmless.derive)?;
         let dirs = directions(
-            &activations(&mut m, &chat, &harmful.derive)?,
+            &activations(&mut *m, &chat, &harmful.derive)?,
             &harmless_rows,
-            &activations(&mut m, &chat, &harmful.held)?,
-            &activations(&mut m, &chat, &harmless.held)?,
+            &activations(&mut *m, &chat, &harmful.held)?,
+            &activations(&mut *m, &chat, &harmless.held)?,
             nl,
             h,
         );

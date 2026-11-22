@@ -56,6 +56,9 @@ pub enum Family {
     Inkling,
 }
 
+/// Inkling 2 Mini's layer visits: 24 layers, 6-17 three times (its residual "layers" for capture and abliteration)
+pub const INKLING_VISITS: usize = 48;
+
 /// Which family the model in `dir` is, if the engine runs it
 pub fn family(dir: &Path) -> Result<Family> {
     let config: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("config.json"))?)
@@ -88,10 +91,9 @@ pub fn load(
     adapter: Option<&Adapter>,
 ) -> Result<Box<dyn Engine>> {
     if family(dir)? == Family::Inkling {
-        ensure!(adapter.is_none(), "LoRA adapters: Qwen models only");
         ensure!(backend() == Backend::Cuda, "Inkling 2 Mini runs on the CUDA backend only");
         #[cfg(has_cuda)]
-        return Ok(Box::new(crate::cuda::inkling::Model::load(dir, max_ctx, slots)?));
+        return Ok(Box::new(crate::cuda::inkling::Model::load(dir, max_ctx, slots, adapter)?));
         #[cfg(not(has_cuda))]
         bail!("no cuda backend in this build");
     }
@@ -174,6 +176,15 @@ pub trait Engine {
     fn set_adapter(&mut self, _slot: u32, _on: bool) -> Result<()> {
         bail!("no adapter loaded")
     }
+    /// The residual activations `capture_forward` gives: (layers, hidden). None: the engine has no capture
+    fn capture_dims(&self) -> Option<(usize, usize)> {
+        None
+    }
+    /// One prompt (slot 0, positions from 0) through the model: per layer the residual stream at its last `k` tokens,
+    /// [layers][k][hidden]; the slot holds the prompt afterwards (release it)
+    fn capture_forward(&mut self, _toks: &[Tok], _k: usize) -> Result<Vec<f32>> {
+        bail!("this engine has no activation capture")
+    }
     /// Whether the model has a draft layer for speculative decoding (the checkpoint's MTP layer)
     fn has_draft(&self) -> bool {
         false
@@ -215,6 +226,12 @@ pub trait Engine {
     /// Bytes of device memory the slots' caches can still take (None: fixed per slot)
     fn cache_room(&self) -> Option<usize> {
         None
+    }
+
+    /// Whether each slot has its own cache of max_ctx positions (cache_room then counts what the slots do not hold
+    /// yet): a request in a slot never waits for device memory, and no idle session has to leave for another's
+    fn fixed_slots(&self) -> bool {
+        false
     }
 
     /// Whether slots can be saved and loaded (save_kv, load_kv, save_state, load_state; sessions::Image)

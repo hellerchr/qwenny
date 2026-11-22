@@ -82,8 +82,12 @@ fn build(chat: &Chat, row: &Json, kind: &str, options: &[String]) -> Result<Item
     });
     last["content"] = json!(text);
     let thought = row.get("thought").filter(|t| t.is_string() || t == &&Json::Bool(true));
-    let kwargs = json!({"enable_thinking": thought.is_some()}).as_object().unwrap().clone();
-    let mut prompt = chat.render(&Json::Array(msgs), None, &kwargs)?;
+    // (think, then decide closes the thought with Qwen's </think>)
+    ensure!(!(chat.inkling && thought.is_some()), "\"thought\" (think, then decide): Qwen models only");
+    let mut prompt = chat.render(&Json::Array(msgs), None, &chat.thinking(thought.is_some()))?;
+    if thought.is_none() {
+        prompt.push_str(chat.answer_start());
+    }
     if let Some(t) = thought.and_then(Json::as_str) {
         prompt.push_str(t.trim_end());
         prompt.push_str("</think>");

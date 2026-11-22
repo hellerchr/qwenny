@@ -406,14 +406,35 @@ pub fn bake_direction(model: &Path, dir_file: &Path, out: &Path, alpha: f32) -> 
 /// The abliteration adapter that removes, from what each layer writes to the residual stream, that layer's unit
 /// direction `r(layer)` (None: the layer is left alone)
 pub fn bake<'a>(model: &Path, r: &dyn Fn(usize) -> Option<&'a [f32]>, out: &Path, alpha: f32) -> Result<()> {
-    let ck = crate::checkpoint::Checkpoint::open(model)?;
     // The serving kernel serves LoRA ranks [8,16,32,64], so pad rank 1 -> 8 with zero rows/cols (exact same edit).
     const RANK: usize = 8;
     let mut tensors: Vec<(String, Dtype, Vec<usize>, Vec<u8>)> = Vec::new();
-    for (layer, base) in writers_of(&ck) {
+    // Inkling 2 Mini: a "layer" is one of its layer visits (6-17 run three times); its layers read mixes of the
+    // finished blocks rather than one residual stream, so the direction is taken out of what each visit reads (its
+    // attention's and MLP's input mixes, before their norms; QWENNY_INKLING_EDIT=writes: out of what it writes, after
+    // the convolutions): A = rᵀ on the vector itself (model.llm.visits.<v>.{attn,mlp}_{read,write}, served by
+    // src/cuda/inkling)
+    let writers: Vec<(usize, String, Option<Vec<f32>>)> =
+        if crate::engine::family(model)? == crate::engine::Family::Inkling {
+            let kind = if std::env::var("QWENNY_INKLING_EDIT").as_deref() == Ok("writes") { "write" } else { "read" };
+            (0..crate::engine::INKLING_VISITS)
+                .flat_map(|v| ["attn", "mlp"].map(|w| (v, format!("model.llm.visits.{v}.{w}_{kind}"), None)))
+                .collect()
+        } else {
+            let ck = crate::checkpoint::Checkpoint::open(model)?;
+            let mut w = Vec::new();
+            for (layer, base) in writers_of(&ck) {
+                let Some(r) = r(layer) else { continue };
+                let (rows, cols, a) = writer_a(&ck, &base, r).with_context(|| format!("writer {base}"))?;
+                ensure!(rows == r.len() && cols > 0, "{base}: {rows} output rows != direction length {}", r.len());
+                w.push((layer, base, Some(a)));
+            }
+            w
+        };
+    for (layer, base, a) in writers {
         let Some(r) = r(layer) else { continue };
-        let (rows, cols, a) = writer_a(&ck, &base, r).with_context(|| format!("writer {base}"))?;
-        ensure!(rows == r.len(), "{base}: {rows} output rows != direction length {}", r.len());
+        let a = a.unwrap_or_else(|| r.to_vec());
+        let (rows, cols) = (r.len(), a.len());
         let stem = format!("base_model.model.{base}");
         let mut a_bytes: Vec<u8> = Vec::with_capacity(RANK * cols * 4); // A = rᵀW in row 0, zeros in rows 1..8, [8][cols]
         a_bytes.extend(a.iter().flat_map(|x| x.to_le_bytes()));

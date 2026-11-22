@@ -31,7 +31,8 @@ fn worse(a: f32, b: f32) -> f32 {
 }
 
 fn max_diff(a: &[f32], b: &[f32]) -> f32 {
-    a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0., worse)
+    // equal values differ by 0 (Inkling's padded vocabulary rows are -inf in both)
+    a.iter().zip(b).map(|(x, y)| if x == y { 0. } else { (x - y).abs() }).fold(0., worse)
 }
 
 /// The index of the largest value (the first of equals)
@@ -85,6 +86,16 @@ fn write_tensors(path: &Path, tensors: &[(String, Dtype, Vec<usize>, Vec<u8>)]) 
     Ok(safetensors::serialize_to_file(views, None, path)?)
 }
 
+/// KL(p || q) of the softmax distributions of two logit rows (f64)
+fn kl_div(p: &[f32], q: &[f32]) -> f64 {
+    let lse = |x: &[f32]| {
+        let mx = x.iter().fold(f32::MIN, |a, &b| a.max(b)) as f64;
+        mx + x.iter().map(|&v| (v as f64 - mx).exp()).sum::<f64>().ln()
+    };
+    let (lp, lq) = (lse(p), lse(q));
+    p.iter().zip(q).map(|(&a, &b)| ((a as f64 - lp).exp()) * ((a as f64 - lp) - (b as f64 - lq))).sum::<f64>().max(0.0)
+}
+
 /// Feed each reference prompt in chunks, compare logits and argmax at every position, then decode greedily.
 /// --write=<file>: also write this engine's logits, argmax and greedy tokens as a reference of the same prompts and
 /// positions (the MLX area compares MLX with CUDA through one; no --limit then). Else it fails when the mean |diff| of
@@ -93,13 +104,14 @@ pub fn check(opts: &Opts, dir: &str, reference: &str, chunk: usize) -> Result<()
     let bytes = read(reference)?;
     let r = SafeTensors::deserialize(&bytes)?;
     let write: Option<String> = opts.opt("write")?;
-    let limit = if write.is_some() { None } else { Some(opts.get::<f32>("limit")?) };
+    let kl_limit: Option<f64> = opts.opt("kl-limit")?;
+    let limit = if write.is_some() || kl_limit.is_some() { None } else { Some(opts.get::<f32>("limit")?) };
     let mut m = opts.load(dir)?;
     let (chunk, vocab) = (chunk.clamp(1, m.max_out()), m.vocab());
     // name, shape, little-endian bytes (i32 or f32)
     let mut out: Vec<(String, Dtype, Vec<usize>, Vec<u8>)> = Vec::new();
     let le_i32 = |v: &[u32]| v.iter().flat_map(|&x| (x as i32).to_le_bytes()).collect::<Vec<u8>>();
-    let mut means = Vec::new();
+    let (mut means, mut kls) = (Vec::new(), Vec::new());
     for p in prompts(&r) {
         let ids = ints(&r, &format!("ids_{p}"))?;
         // a reference with the top-k log-probabilities at every position (tools/make_reference_vllm.py) instead of
@@ -119,6 +131,8 @@ pub fn check(opts: &Opts, dir: &str, reference: &str, chunk: usize) -> Result<()
         let ref_argmax = ints(&r, &format!("argmax_{p}"))?;
         let ref_gen = ints(&r, &format!("gen_{p}"))?;
         let (mut agree, mut max_diff, mut sum_diff, mut compared) = (0, 0f32, 0f64, 0);
+        // KL(reference || ours) of the softmax over the reference's width, summed over the compared positions
+        let (mut kl_sum, mut kl_max, mut kl_all) = (0f64, 0f64, Vec::new());
         // where the largest difference is: position, token, our logit, the reference's
         let mut worst = (0, 0, 0f32, 0f32);
         let mut next = 0;
@@ -153,6 +167,10 @@ pub fn check(opts: &Opts, dir: &str, reference: &str, chunk: usize) -> Result<()
                     compared += 1;
                 } else if let Some(row) = pos.iter().position(|&q| q as usize == at) {
                     let theirs = &ref_logits[row * width..(row + 1) * width];
+                    let kl = kl_div(theirs, &ours[..width]);
+                    kl_sum += kl;
+                    kl_max = kl_max.max(kl);
+                    kl_all.push((kl, at));
                     for (t, (a, b)) in ours[..width].iter().zip(theirs).enumerate() {
                         let d = (a - b).abs();
                         if d > max_diff {
@@ -187,9 +205,20 @@ pub fn check(opts: &Opts, dir: &str, reference: &str, chunk: usize) -> Result<()
         }
         let mean = sum_diff / (compared * if topk { k } else { width }) as f64;
         means.push(mean as f32);
+        let kl_mean = if topk { 0.0 } else { kl_sum / compared.max(1) as f64 };
+        kls.push(kl_mean);
+        kl_all.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let kl_med = kl_all.get(kl_all.len() / 2).map_or(0.0, |x| x.0);
+        if std::env::var_os("QWENNY_KL_LIST").is_some() {
+            println!(
+                "KL by position (worst last): {:?}",
+                kl_all.iter().map(|(k, a)| format!("{a}:{k:.1e}")).collect::<Vec<_>>()
+            );
+        }
         println!(
             "prompt {p}: {} tokens, argmax agrees at {agree}/{}, {} at {compared} positions: max |diff| {max_diff:.4} \
-             (position {}, token {}: {:.3} vs. {:.3}), mean {mean:.5}; greedy matches the first {gen_agree}/{} tokens",
+             (position {}, token {}: {:.3} vs. {:.3}), mean {mean:.5}, KL mean {kl_mean:.2e} median {kl_med:.2e} max {kl_max:.2e}; greedy \
+             matches the first {gen_agree}/{} tokens",
             ids.len(),
             ids.len(),
             if topk { format!("log-probabilities of the top {k}") } else { "logits".into() },
@@ -204,7 +233,12 @@ pub fn check(opts: &Opts, dir: &str, reference: &str, chunk: usize) -> Result<()
         write_tensors(Path::new(&path), &out)?;
         println!("wrote {path}");
     }
-    if let Some(limit) = limit {
+    if let Some(kl_limit) = kl_limit {
+        // the logits' distribution instead of their values: a 16-bit model is within --kl-limit of the reference
+        let worst = kls.iter().cloned().fold(0f64, f64::max);
+        ensure!(worst < kl_limit, "check: mean KL per prompt: {worst:.3e} is not below the limit {kl_limit:.1e}");
+        println!("mean KL(reference || ours) at most {worst:.2e} per prompt (< {kl_limit:.1e})");
+    } else if let Some(limit) = limit {
         let worst = below("check: mean |diff| per prompt", means, limit)?;
         println!("mean |logit diff| at most {worst:.5} per prompt (< {limit})");
     }
@@ -536,7 +570,7 @@ pub fn capture(opts: &Opts, dir: &str, prompts: &str, out: &str) -> Result<()> {
     ensure!(k >= 1, "--last must be >= 1");
     let ctx = opts.get("ctx")?;
     let chat = chat::Chat::load(Path::new(dir))?;
-    let kwargs = serde_json::json!({"enable_thinking": false}).as_object().unwrap().clone();
+    let kwargs = chat.thinking(false);
     // prompts.jsonl is project input (not raw/ untrusted), parsed as plain JSON per line
     let text = std::fs::read_to_string(prompts).with_context(|| format!("reading {prompts}"))?;
     let rows: Vec<(String, String)> = text
@@ -553,11 +587,11 @@ pub fn capture(opts: &Opts, dir: &str, prompts: &str, out: &str) -> Result<()> {
     ensure!(!rows.is_empty(), "no prompts in {prompts}");
 
     let adapter = opts.adapter()?;
-    let mut m = crate::cuda::qwen::Model::load(Path::new(dir), ctx, 1, opts.int8(), adapter.as_ref().map(|a| &a.1))?;
+    let mut m = crate::engine::load(Path::new(dir), ctx, 1, opts.int8(), adapter.as_ref().map(|a| &a.1))?;
     if adapter.is_some() {
         m.set_adapter(0, true)?;
     }
-    let (nl, h) = (m.n_layers(), m.hidden());
+    let (nl, h) = m.capture_dims().context("this model has no activation capture")?;
 
     let mut group_names: Vec<String> = Vec::new();
     let mut group_ids: Vec<u32> = Vec::new();
@@ -1076,6 +1110,10 @@ pub fn cachecheck(opts: &Opts, dir: &str) -> Result<()> {
     let pool = m.pin_host(2 << 30).map_err(|e| println!("no pinned host memory ({e:#}): pageable only")).ok();
     // 20,000: the second image reuses the first's whole chunk of 8,192 positions (sessions::CHUNK)
     for (k, len) in [1500usize, 4000, 20000].into_iter().enumerate() {
+        if len + 12 > m.max_ctx() {
+            println!("context {len}: skipped, the slots hold {} positions", m.max_ctx());
+            continue;
+        }
         crate::hostmem::install(pool.clone().filter(|_| k % 2 == 0));
         let ids: Vec<u32> = (0..len).map(|i| 1000 + ((i * 7919) % 20000) as u32).collect();
         let cut = len / 2 / 64 * 64;
