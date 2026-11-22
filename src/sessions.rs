@@ -918,7 +918,19 @@ impl Store {
         spare: Option<u64>,
     ) -> Result<Option<Resume>> {
         while self.entries.len() + running >= self.max {
-            let Some(i) = self.lru(|e| !e.parked && e.movable() && Some(e.id) != spare) else { return Ok(None) };
+            // the least recently used idle sequence; with none, a pinned prefix (other than the one shared): a request
+            // must not wait for ever when pinned prefixes hold every other slot (fixed slots: two, homie's pins)
+            let i = match self.lru(|e| !e.parked && e.movable() && Some(e.id) != spare) {
+                Some(i) => i,
+                None => {
+                    let Some(i) = self.lru(|e| !e.parked && Some(e.id) != spare) else { return Ok(None) };
+                    eprintln!(
+                        "cache: a pinned prefix ({} tokens) gives way to a new session (every slot held)",
+                        self.entries[i].held.tokens.len()
+                    );
+                    i
+                }
+            };
             if let Place::Slot(s, _) = self.entries.swap_remove(i).at {
                 m.release(s)?;
                 free.push(s);
@@ -1436,5 +1448,25 @@ mod tests {
         }
         let pinned: Vec<u32> = few.entries.iter().filter(|e| e.pin > 0).map(|e| e.held.tokens[0]).collect();
         assert_eq!(pinned, vec![8]);
+    }
+
+    #[test]
+    fn a_new_session_does_not_wait_for_pinned_prefixes() {
+        // two slots, both holding pinned prefixes; a new session sharing the first takes the second's slot
+        let fake = Fake { room: 1 << 30, held: vec![200; 2], saved: Vec::new() };
+        let mut m: Box<dyn Engine> = Box::new(fake);
+        let mut f2 = Fake { room: 1 << 30, held: vec![0; 2], saved: Vec::new() };
+        let (mut st, _) = idle_store(&mut f2, life(0), &[]);
+        st.max = 2;
+        for k in 0..2u32 {
+            let snaps = vec![(100, HostBuf::vec(8))];
+            st.put(k, Held { tokens: vec![k; 200], adapter: false, dirty: false, snaps }, Some(1));
+        }
+        for e in st.entries.iter_mut() {
+            e.pin = 1;
+        }
+        let spare = st.entries.iter().find(|e| e.held.tokens[0] == 0).map(|e| e.id);
+        let got = st.fresh(&mut m, &mut Vec::new(), 0, spare).unwrap();
+        assert_eq!(got.map(|g| g.0), Some(1));
     }
 }

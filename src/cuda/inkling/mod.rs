@@ -1272,7 +1272,8 @@ impl Model {
         let (free, _) = cudarc::driver::result::mem_get_info()?;
         let reserve =
             std::env::var("QWENNY_RESERVE_MB").ok().and_then(|v| v.parse::<usize>().ok()).map_or(RESERVE, |m| m << 20);
-        let fit = |row: usize| (free.saturating_sub(reserve + conv_bytes + rings(row) + ds_fixed) / per_pos) / 256 * 256;
+        let fit =
+            |row: usize| (free.saturating_sub(reserve + conv_bytes + rings(row) + ds_fixed) / per_pos) / 256 * 256;
         model.ring8 = std::env::var_os("QWENNY_RING8").is_some()
             || (fit(KROW16) < max_ctx && std::env::var_os("QWENNY_RING16").is_none());
         let fits = fit(model.ring_row());
@@ -1290,8 +1291,12 @@ impl Model {
             model.visits.push(Visit {
                 layer,
                 len,
-                k: s.alloc_zeros::<i8>(slots * len * if (layer + 1).is_multiple_of(BLOCK) { KROW } else { model.ring_row() })?,
-                v: s.alloc_zeros::<i8>(slots * len * if (layer + 1).is_multiple_of(BLOCK) { KROW } else { model.ring_row() })?,
+                k: s.alloc_zeros::<i8>(
+                    slots * len * if (layer + 1).is_multiple_of(BLOCK) { KROW } else { model.ring_row() },
+                )?,
+                v: s.alloc_zeros::<i8>(
+                    slots * len * if (layer + 1).is_multiple_of(BLOCK) { KROW } else { model.ring_row() },
+                )?,
                 conv: [
                     z(slots * CONV_RING * KVD)?,
                     z(slots * CONV_RING * KVD)?,
@@ -1953,7 +1958,16 @@ impl Model {
             "kv_put",
             (n, 1, 1),
             256,
-            &[A::P(kc), A::P(vc), A::P(ck), A::P(cv), A::I(len), A::I(i32::from(!l.full && !self.ring8)), A::P(ts), A::P(tp)],
+            &[
+                A::P(kc),
+                A::P(vc),
+                A::P(ck),
+                A::P(cv),
+                A::I(len),
+                A::I(i32::from(!l.full && !self.ring8)),
+                A::P(ts),
+                A::P(tp),
+            ],
         )?;
         let (rel, sink, g, att, o) = (self.p(&b.rel), self.p(&b.sink), self.p(&b.g), self.p(&b.att), self.p(&b.o));
         self.mm(xq, &l.wr, rel, n, NH * DREL, H, false)?;
