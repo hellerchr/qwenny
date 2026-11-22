@@ -928,6 +928,7 @@ const KERNELS: &[&str] = &[
     "dec_attn_out",
     "fa",
     "fa8",
+    "fa16",
     "fa_combine",
     "ds_fa_combine",
     "dec_route",
@@ -991,12 +992,19 @@ const KERNELS: &[&str] = &[
     "grp_up_fp8",
     "grp_up_q8",
     "grp_down_fp4",
+    "grp2_up_fp4",
+    "grp2_down_fp4",
     "grp_down_fp8",
+    "grp2_up_fp8",
+    "grp2_down_fp8",
     "grp_down_q8",
+    "grp2_up_q8",
+    "grp2_down_q8",
     "grp_sum",
     "tcg_pack",
     "tcg_mm",
     "tcg_mm_q8",
+    "tcg2_q8",
     "attn_relb",
     "attn_tile",
     "gather_rows",
@@ -1503,7 +1511,7 @@ impl Model {
                 A::P(tp),
                 A::I(n as i32),
             ];
-            self.go(if l.full { "fa8" } else { "fa" }, (n.div_ceil(16), NKV, z), 32 * GROUP, &args)?;
+            self.go(if l.full { "fa8" } else { "fa16" }, (n.div_ceil(16), NKV, z), 32 * GROUP, &args)?;
             self.go("fa_combine", (n, NH, 1), HD, &[A::P(part), A::I(z as i32), A::P(sink), A::P(g), A::P(att)])?;
         }
         self.mm(att, &l.wo, o, n, H, QW, false)?;
@@ -1789,6 +1797,9 @@ impl Model {
             )?;
             let args =
                 [A::P(xp), A::P(pw), A::P(y), A::I(n as i32), A::I(rows as i32), A::I(cols as i32), A::I(add as i32)];
+            if w.q8 && std::env::var_os("QWENNY_TCG1").is_none() {
+                return self.go("tcg2_q8", (rows.div_ceil(128), n.div_ceil(64), 1), 256, &args);
+            }
             let k = if w.q8 { "tcg_mm_q8" } else { "tcg_mm" };
             return self.go(k, (rows.div_ceil(16), n.div_ceil(64), 1), 256, &args);
         }
@@ -1972,7 +1983,7 @@ impl Model {
                 A::P(tp),
                 A::I(n as i32),
             ];
-            self.go(if l.full { "fa8" } else { "fa" }, (n.div_ceil(16), NKV, 1), 32 * GROUP, &args)?;
+            self.go(if l.full { "fa8" } else { "fa16" }, (n.div_ceil(16), NKV, 1), 32 * GROUP, &args)?;
         }
         self.mm(xq, &l.wg, g, n, QW, H, false)?;
         self.go("gate_sigmoid", (n, 1, 1), 256, &[A::P(att), A::P(g)])?;
@@ -2019,10 +2030,11 @@ impl Model {
         self.go("grp_pack_x", (tiles, 1, 1), 256, &[A::P(x), A::P(pair), A::P(ntt), A::P(xp)])?;
         let item = [A::P(xp), A::P(iexp), A::P(it0), A::P(itn), A::P(ni)];
         let up = [&item[..], &[A::P(w13), A::P(s13), A::P(f13), A::P(gy)]].concat();
-        self.go(&format!("grp_up_{fmt}"), (2 * FF / (128 * GRP_R), items, 1), 256, &up)?;
+        let g2 = if std::env::var_os("QWENNY_GRP1").is_some() { "grp" } else { "grp2" };
+        self.go(&format!("{g2}_up_{fmt}"), (2 * FF / (128 * GRP_R), items, 1), 256, &up)?;
         self.go("grp_pack_act", (tiles, 1, 1), 256, &[A::P(gy), A::P(pair), A::P(ntt), A::P(xp)])?;
         let down = [&item[..], &[A::P(w2), A::P(s2), A::P(f2), A::P(gy)]].concat();
-        self.go(&format!("grp_down_{fmt}"), (H / (128 * GRP_R), items, 1), 256, &down)?;
+        self.go(&format!("{g2}_down_{fmt}"), (H / (128 * GRP_R), items, 1), 256, &down)?;
         self.go("grp_sum", (n, 1, 1), 256, &[A::P(gy), A::P(idx), A::P(wt), A::P(slot), A::P(out)])
     }
 

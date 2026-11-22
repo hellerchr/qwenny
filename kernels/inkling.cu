@@ -1762,7 +1762,7 @@ TC(1, 16, 2, _t2)
 // its tiles. The products are tc_gemv's: weights as bf16 A fragments (an E2M1 or E4M3 code times its block scale is
 // exact in bf16: at most 6 significant bits), the input split into 3 bf16 parts, each 16-wide slice in a fresh
 // accumulator, f32 sums: f32's products up to the summation order.
-#define GRP_T8 4
+#define GRP_T8 8
 #define GRP_SPLIT 1
 // f16 fragments and products (a code times its block scale is exact in f16 too; the inputs rounded to f16, as the
 // Qwen engine's products take them)
@@ -1904,7 +1904,7 @@ __device__ __forceinline__ uint4 grp_a(const GrpRaw& o) {
 // before they are multiplied (a warp that waits for one tile's bytes at a time runs at a fraction of the memory's
 // speed). xp: grp_pack's fragments.
 #define GRP_R 1
-#define GRP_NB 8
+#define GRP_NB 2
 template <int FP4, int M, int K>
 __device__ __forceinline__ void grp_mm(const uint2* xp, const int* iexp, const int* it0, const int* itn, const int* ni,
                                        const uint8_t* w, const uint8_t* sc, const float* factor, float* y) {
@@ -1965,6 +1965,140 @@ __device__ __forceinline__ void grp_mm(const uint2* xp, const int* iexp, const i
 GRP(fp4, 1)
 GRP(fp8, 0)
 GRP(q8, 2)
+
+// The grouped experts as a tiled product: block (128 rows of the item's expert, item: up to 8 tiles of 8 tokens), 8
+// warps of 32 rows x 32 tokens; per 32 columns of K the block dequantizes its 128 rows into shared memory once (f16:
+// a code times its block scale, as grp_a) and stages the tokens' fragments (grp_pack's) with cp.async, both double
+// buffered; A fragments by ldmatrix. The same products as grp_mm (f16 weights and inputs, f32 sums).
+#define G2_KC 32
+#define G2_AP (G2_KC + 8)
+template <int FP4, int K>
+__device__ __forceinline__ void g2_load(const uint8_t* w, const uint8_t* sc, size_t row, int k0, int half,
+                                        uint4& raw, uint32_t& sbits) {
+    // this thread's 16 values of the row: columns k0 + 16 half ..
+    int c = k0 + 16 * half;
+    if (FP4 == 1) {
+        uint2 v = __ldg((const uint2*)(w + row * (K / 2) + c / 2));
+        raw = make_uint4(v.x, v.y, 0, 0);
+        sbits = __ldg(sc + row * (K / 16) + c / 16);
+    } else {
+        raw = __ldg((const uint4*)(w + row * K + c));
+        sbits = FP4 == 2 ? __ldg((const uint16_t*)sc + row * (K / 32) + c / 32) : __ldg(sc + row * (K / 32) + c / 32);
+    }
+}
+template <int FP4>
+__device__ __forceinline__ void g2_store(const uint4& raw, uint32_t sbits, __half* dst) {
+    float v[16], bs;
+    if (FP4 == 1) {
+        bs = e4m3(sbits) * 16384.f;
+        fp4x8(raw.x, v), fp4x8(raw.y, v + 8);
+    } else {
+        bs = FP4 == 2 ? __half2float(*(const __half*)&sbits) : exp2f((float)sbits - 127.f) * 256.f;
+        uint32_t ww[4] = {raw.x, raw.y, raw.z, raw.w};
+#pragma unroll
+        for (int i = 0; i < 4; i++) v8x4<FP4>(ww[i], v + 4 * i);
+    }
+    uint32_t h[8];
+#pragma unroll
+    for (int i = 0; i < 8; i++) h[i] = pack_h2(v[2 * i] * bs, v[2 * i + 1] * bs);
+    *(uint4*)dst = make_uint4(h[0], h[1], h[2], h[3]);
+    *(uint4*)(dst + 8) = make_uint4(h[4], h[5], h[6], h[7]);
+}
+template <int FP4, int M, int K>
+__device__ __forceinline__ void grp2_mm(const uint2* xp, const int* iexp, const int* it0, const int* itn,
+                                        const int* ni, const uint8_t* w, const uint8_t* sc, const float* factor,
+                                        float* y) {
+    __shared__ __align__(16) __half As[2][128][G2_AP];
+    __shared__ __align__(16) uint2 Bs[2][8][G2_KC / 16][32];
+    int u = blockIdx.y;
+    if (u >= *ni) return;
+    int e = iexp[u], t0 = it0[u], nt = itn[u];
+    int tid = threadIdx.x, warp = tid / 32, lane = tid % 32, g = lane >> 2, q = lane & 3;
+    int wr = warp >> 1, wt = warp & 1;  // rows 32 wr .., token tiles wt, wt + 2, ..
+    int r0 = blockIdx.x * 128;
+    // the A rows this thread dequantizes: row tid / 2, 16 columns (half)
+    size_t arow = (size_t)e * M + r0 + tid / 2;
+    int ahalf = tid & 1;
+    auto stage_b = [&](int b, int k0) {
+        // nt tiles x 2 k16 x 32 lanes x 8 bytes: 16-byte copies of 2 lanes
+        for (int c = tid; c < nt * (G2_KC / 16) * 16; c += 256) {
+            int j = c / ((G2_KC / 16) * 16), kk = (c / 16) % (G2_KC / 16), l2 = c % 16;
+            cp_async16(&Bs[b][j][kk][2 * l2], xp + ((size_t)(t0 + j) * (K / 16) + k0 / 16 + kk) * 32 + 2 * l2);
+        }
+        asm volatile("cp.async.commit_group;\n" ::);
+    };
+    float c[2][4][4];
+#pragma unroll
+    for (int i = 0; i < 2; i++)
+#pragma unroll
+        for (int j = 0; j < 4; j++) c[i][j][0] = c[i][j][1] = c[i][j][2] = c[i][j][3] = 0.f;
+    uint4 raw;
+    uint32_t sb;
+    g2_load<FP4, K>(w, sc, arow, 0, ahalf, raw, sb);
+    stage_b(0, 0);
+    g2_store<FP4>(raw, sb, &As[0][tid / 2][16 * ahalf]);
+    asm volatile("cp.async.wait_group 0;\n" ::);
+    __syncthreads();
+    int buf = 0;
+    for (int k0 = 0; k0 < K; k0 += G2_KC, buf ^= 1) {
+        bool more = k0 + G2_KC < K;
+        if (more) {
+            g2_load<FP4, K>(w, sc, arow, k0 + G2_KC, ahalf, raw, sb);
+            stage_b(buf ^ 1, k0 + G2_KC);
+        }
+#pragma unroll
+        for (int kk = 0; kk < G2_KC / 16; kk++) {
+            uint4 a[2];
+#pragma unroll
+            for (int mt = 0; mt < 2; mt++) {
+                int rr = 32 * wr + 16 * mt + (lane % 8) + 8 * ((lane / 8) % 2), cc = 16 * kk + 8 * (lane / 16);
+                uint32_t addr = (uint32_t)__cvta_generic_to_shared(&As[buf][rr][cc]);
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                             : "=r"(a[mt].x), "=r"(a[mt].y), "=r"(a[mt].z), "=r"(a[mt].w)
+                             : "r"(addr));
+            }
+#pragma unroll
+            for (int jt = 0; jt < 4; jt++) {
+                int j = wt + 2 * jt;
+                if (j >= nt) break;
+                uint2 bb = Bs[buf][j][kk][lane];
+#pragma unroll
+                for (int mt = 0; mt < 2; mt++) mma_f16(c[mt][jt], a[mt], bb.x, bb.y);
+            }
+        }
+        if (more) {
+            g2_store<FP4>(raw, sb, &As[buf ^ 1][tid / 2][16 * ahalf]);
+            asm volatile("cp.async.wait_group 0;\n" ::);
+        }
+        __syncthreads();
+    }
+    float f = FP4 == 1 ? factor[e] : 1.f;
+#pragma unroll
+    for (int mt = 0; mt < 2; mt++) {
+        int r = r0 + 32 * wr + 16 * mt + g;
+#pragma unroll
+        for (int jt = 0; jt < 4; jt++) {
+            int j = wt + 2 * jt;
+            if (j >= nt) break;
+            float* o = y + (size_t)((t0 + j) * 8 + 2 * q) * M + r;
+            o[0] = c[mt][jt][0] * f, o[M] = c[mt][jt][1] * f, o[8] = c[mt][jt][2] * f, o[M + 8] = c[mt][jt][3] * f;
+        }
+    }
+}
+#define GRP2(F, FP4)                                                                                                 \
+    extern "C" __global__ void __launch_bounds__(256)                                                               \
+        grp2_up_##F(const uint2* xp, const int* iexp, const int* it0, const int* itn, const int* ni,                 \
+                    const uint8_t* w, const uint8_t* sc, const float* factor, float* y) {                            \
+        grp2_mm<FP4, 2 * FF, H>(xp, iexp, it0, itn, ni, w, sc, factor, y);                                           \
+    }                                                                                                                \
+    extern "C" __global__ void __launch_bounds__(256)                                                               \
+        grp2_down_##F(const uint2* xp, const int* iexp, const int* it0, const int* itn, const int* ni,               \
+                      const uint8_t* w, const uint8_t* sc, const float* factor, float* y) {                          \
+        grp2_mm<FP4, H, FF>(xp, iexp, it0, itn, ni, w, sc, factor, y);                                               \
+    }
+GRP2(fp4, 1)
+GRP2(fp8, 0)
+GRP2(q8, 2)
 
 // Dense products of a prompt step, as the grouped experts': x [n][K] as B fragments in tiles of 8 tokens (tcg_pack:
 // out[n / 8][K / 16][TCG_SPLIT][32]), then y[n][M] (+)= x . W^T with W's packed tiles (tc_pack) read once for
@@ -2125,6 +2259,85 @@ extern "C" __global__ void __launch_bounds__(256) tcg_mm_q8(const uint2* xp, con
         for (int wv = 0; wv < 8; wv++) sum += red[wv][j][r][t];
         float* o = y + (size_t)tok * M + rw;
         *o = add ? *o + sum : sum;
+    }
+}
+
+// tcg_mm_q8 tiled: block (128 rows, 64 tokens), 8 warps of 32 rows x 32 tokens; per 32 columns of K the block stages
+// its 8 Q8B blocks and the tokens' fragments (tcg_pack's) with cp.async, double buffered; A fragments from the staged
+// blocks as they are (q8_frag_h), each block's two products in a fresh accumulator times the rows' scales.
+extern "C" __global__ void __launch_bounds__(256) tcg2_q8(const uint2* xp, const uint8_t* P, float* y, int n, int M,
+                                                          int K, int add) {
+    __shared__ __align__(16) uint8_t As[2][8][Q8B];
+    __shared__ __align__(16) uint2 Bs[2][8][2][32];
+    int tid = threadIdx.x, warp = tid / 32, lane = tid % 32, g = lane >> 2, q = lane & 3;
+    int wr = warp >> 1, wt = warp & 1;
+    int NKT = K / 16, NKB = K / 32, NRT = (M + 15) / 16, rt0 = blockIdx.x * 8, tt0 = blockIdx.y * 8;
+    int nt = min(8, (n + 7) / 8 - tt0), nr = min(8, NRT - rt0);
+    auto stage = [&](int b, int kb) {
+        // A: nr blocks of 34 uint4; B: nt tiles x 2 k16 x 16 pairs of lanes
+        for (int c = tid; c < nr * (Q8B / 16); c += 256) {
+            int r = c / (Q8B / 16), o = c % (Q8B / 16);
+            cp_async16(&As[b][r][16 * o], P + ((size_t)(rt0 + r) * NKB + kb) * Q8B + 16 * o);
+        }
+        for (int c = tid; c < nt * 2 * 16; c += 256) {
+            int j = c / 32, kk = (c / 16) % 2, l2 = c % 16;
+            cp_async16(&Bs[b][j][kk][2 * l2], xp + ((size_t)(tt0 + j) * NKT + 2 * kb + kk) * 32 + 2 * l2);
+        }
+        asm volatile("cp.async.commit_group;\n" ::);
+    };
+    float c[2][4][4];
+#pragma unroll
+    for (int i = 0; i < 2; i++)
+#pragma unroll
+        for (int j = 0; j < 4; j++) c[i][j][0] = c[i][j][1] = c[i][j][2] = c[i][j][3] = 0.f;
+    stage(0, 0);
+    int buf = 0;
+    for (int kb = 0; kb < NKB; kb++, buf ^= 1) {
+        if (kb + 1 < NKB) {
+            stage(buf ^ 1, kb + 1);
+            asm volatile("cp.async.wait_group 1;\n" ::);
+        } else {
+            asm volatile("cp.async.wait_group 0;\n" ::);
+        }
+        __syncthreads();
+#pragma unroll
+        for (int mt = 0; mt < 2; mt++) {
+            int r = 2 * wr + mt;
+            if (r >= nr) break;
+            uint4 wv = *(const uint4*)&As[buf][r][16 * lane];
+            const __half* sc = (const __half*)&As[buf][r][512];
+            float s0 = __half2float(sc[g]), s1 = __half2float(sc[g + 8]);
+            uint4 a0 = q8_frag_h(wv, 0), a1 = q8_frag_h(wv, 1);
+#pragma unroll
+            for (int jt = 0; jt < 4; jt++) {
+                int j = wt + 2 * jt;
+                if (j >= nt) break;
+                uint2 b0 = Bs[buf][j][0][lane], b1 = Bs[buf][j][1][lane];
+                float t[4] = {0.f, 0.f, 0.f, 0.f};
+                mma_f16(t, a0, b0.x, b0.y);
+                mma_f16(t, a1, b1.x, b1.y);
+                c[mt][jt][0] += t[0] * s0, c[mt][jt][1] += t[1] * s0, c[mt][jt][2] += t[2] * s1, c[mt][jt][3] += t[3] * s1;
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int mt = 0; mt < 2; mt++) {
+        int r = 2 * wr + mt;
+        if (r >= nr) break;
+#pragma unroll
+        for (int jt = 0; jt < 4; jt++) {
+            int j = wt + 2 * jt;
+            if (j >= nt) break;
+            int row = (rt0 + r) * 16 + g, tok = (tt0 + j) * 8 + 2 * q;
+#pragma unroll
+            for (int z = 0; z < 4; z++) {
+                int rw = row + 8 * (z >> 1), tk = tok + (z & 1);
+                if (rw >= M || tk >= n) continue;
+                float* o = y + (size_t)tk * M + rw;
+                *o = add ? *o + c[mt][jt][z] : c[mt][jt][z];
+            }
+        }
     }
 }
 
@@ -2711,6 +2924,222 @@ extern "C" __global__ void __launch_bounds__(32 * GROUP) fa8(const float* q, con
                         // byte d % 4 of word d / 4 of each row: (row k1, row k1 + 1) as a pair
                         const uint32_t sel = (d % 4) | ((d % 4 + 4) << 4);
                         uint32_t b0 = i8_h2(w0[d / 4], w1[d / 4], sel), b1 = i8_h2(w8[d / 4], w9[d / 4], sel);
+                        mma_f16(O[d], pa, b0, b1);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+#pragma unroll
+        for (int r = 0; r < 2; r++) {
+            if (!mine[r]) continue;
+            size_t rh = (size_t)row[r] * NH + h;
+            if (Z == 1) {
+                float tot = l[r] + expf(sink[rh] - m[r]);
+                float* o = out + rh * HD + 32 * qq;
+#pragma unroll
+                for (int d = 0; d < HD / 8; d++) o[d] = O[d][2 * r] / tot, o[16 + d] = O[d][2 * r + 1] / tot;
+            } else {
+                float* pp = part + (rh * Z + z) * (HD + 2);
+                if (qq == 0) pp[0] = m[r], pp[1] = l[r];
+#pragma unroll
+                for (int d = 0; d < HD / 8; d++) pp[2 + 32 * qq + d] = O[d][2 * r], pp[2 + 32 * qq + 16 + d] = O[d][2 * r + 1];
+            }
+        }
+    }
+}
+// fa16: fa8's design for the sliding layers' f16 rings: 32-key stages of raw halves (cp.async, two in flight), the
+// head's dims permuted alike in Q and K and for V's columns, the window's masks
+#define FA16_KT 32
+#define FA16_P (HD + 8)
+extern "C" __global__ void __launch_bounds__(32 * GROUP) fa16(const float* q, const int8_t* ck, const int8_t* cv, int len,
+                                                             int sliding, const float* relb, const float* sink,
+                                                             float* out, float* part, const int* tok_slot,
+                                                             const int* tok_pos, int n) {
+    __shared__ __align__(16) __half Kr[2][FA16_KT][FA16_P];
+    __shared__ __align__(16) __half Vr[2][FA16_KT][FA16_P];
+    __shared__ int pass_slot[16], pass_any;
+    int t0 = blockIdx.x * 16, kv = blockIdx.y, z = blockIdx.z, Z = gridDim.z;
+    int warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane >> 2, qq = lane & 3, h = kv * GROUP + warp;
+    int row[2] = {t0 + g, t0 + g + 8}, p[2], sl[2], lo[2];
+#pragma unroll
+    for (int j = 0; j < 2; j++) {
+        bool ok = row[j] < n;
+        p[j] = ok ? tok_pos[row[j]] : -1;
+        sl[j] = ok ? tok_slot[row[j]] : -1;
+        lo[j] = max(0, p[j] - WIN + 1);
+    }
+    if (threadIdx.x == 0) {
+        int k = 0, last = -2;
+        for (int i = 0; i < 16; i++) {
+            int s_ = t0 + i < n ? tok_slot[t0 + i] : -1;
+            if (s_ >= 0 && s_ != last) pass_slot[k++] = s_, last = s_;
+        }
+        for (; k < 16; k++) pass_slot[k] = -1;
+        // whether split z has keys in any pass (else its partial rows say so, and the block is done)
+        int any = 0;
+        for (int ps = 0; ps < 16 && pass_slot[ps] >= 0; ps++) {
+            int kmin = 0x7fffffff, kmax = -1;
+            for (int i = 0; i < 16; i++) {
+                int t = t0 + i;
+                if (t < n && tok_slot[t] == pass_slot[ps]) {
+                    int pp = tok_pos[t];
+                    kmin = min(kmin, max(0, pp - WIN + 1)), kmax = max(kmax, pp);
+                }
+            }
+            kmin &= ~(FA16_KT - 1);
+            int ntile = (kmax - kmin) / FA16_KT + 1, per = (ntile + Z - 1) / Z;
+            any |= z * per < ntile;
+        }
+        pass_any = any;
+    }
+    __syncthreads();
+    if (!pass_any) {
+#pragma unroll
+        for (int r = 0; r < 2; r++)
+            if (p[r] >= 0 && qq == 0) {
+                float* pp = part + (((size_t)row[r] * NH + h) * Z + z) * (HD + 2);
+                pp[0] = -INFINITY, pp[1] = 0.f;
+            }
+        return;
+    }
+    // Q as A fragments, the head's dims permuted alike in Q and K (a dot sums them in any order): k index kk of
+    // product d is dim 32 (kk % 8 / 2) + 4 d + 2 (kk / 8) + kk % 2, so that a lane's dims over all d are 32 bytes of
+    // a key's row
+    uint4 qf[HD / 16];
+#pragma unroll
+    for (int d = 0; d < HD / 16; d++) {
+        uint32_t a[2][2];
+#pragma unroll
+        for (int j = 0; j < 2; j++) {
+            float2 x = make_float2(0.f, 0.f), y = x;
+            if (p[j] >= 0) {
+                const float* qr = q + ((size_t)row[j] * NH + h) * HD + 32 * qq + 4 * d;
+                x = *(const float2*)qr, y = *(const float2*)(qr + 2);
+            }
+            a[j][0] = pack_h2(x.x, x.y), a[j][1] = pack_h2(y.x, y.y);
+        }
+        qf[d] = make_uint4(a[0][0], a[1][0], a[0][1], a[1][1]);
+    }
+    const float scale = rsqrtf((float)HD);
+    for (int ps = 0; ps < 16; ps++) {
+        int slot = pass_slot[ps];
+        if (slot < 0) break;
+        int kmin = 0x7fffffff, kmax = -1;
+        for (int i = 0; i < 16; i++) {
+            int t = t0 + i;
+            if (t < n && tok_slot[t] == slot) {
+                int pp = tok_pos[t];
+                kmin = min(kmin, max(0, pp - WIN + 1)), kmax = max(kmax, pp);
+            }
+        }
+        kmin &= ~(FA16_KT - 1);
+        int ntile = (kmax - kmin) / FA16_KT + 1, per = (ntile + Z - 1) / Z;
+        int ka = kmin + z * per * FA16_KT, kb = min(kmax + 1, ka + per * FA16_KT);
+        bool mine[2] = {sl[0] == slot, sl[1] == slot};
+        float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f};
+        float O[HD / 8][4];
+#pragma unroll
+        for (int d = 0; d < HD / 8; d++) O[d][0] = O[d][1] = O[d][2] = O[d][3] = 0.f;
+        const int8_t* kh = ck + (size_t)slot * len * KROW16;
+        const int8_t* vh = cv + (size_t)slot * len * KROW16;
+        // stage keys k0 .. k0 + 63 into buffer b (keys outside [ka, kb) zero)
+        auto fetch = [&](int b, int k0) {
+            // a key's head: 256 bytes of K and of V, 16 copies each
+            for (int c = threadIdx.x; c < FA16_KT * 16; c += 32 * GROUP) {
+                int key = c / 16, ch = c % 16, kp = k0 + key;
+                bool ok = kp >= ka && kp < kb;
+                size_t r = (size_t)((ok ? kp : ka) % len) * KROW16 + 2 * kv * HD + 16 * ch;
+                cp_async16((int8_t*)&Kr[b][key][0] + 16 * ch, kh + r, ok);
+                cp_async16((int8_t*)&Vr[b][key][0] + 16 * ch, vh + r, ok);
+            }
+            asm volatile("cp.async.commit_group;\n" ::);
+        };
+        __syncthreads();  // (the previous pass's stages read)
+        if (ka < kb) fetch(0, ka);
+        int b = 0;
+        for (int k0 = ka; k0 < kb; k0 += FA16_KT, b ^= 1) {
+            if (k0 + FA16_KT < kb) {
+                fetch(b ^ 1, k0 + FA16_KT);
+                asm volatile("cp.async.wait_group 1;\n" ::);
+            } else {
+                asm volatile("cp.async.wait_group 0;\n" ::);
+            }
+            __syncthreads();
+            if (!__all_sync(0xffffffff, !mine[0] && !mine[1])) {
+                float S[FA16_KT / 8][4];
+#pragma unroll
+                for (int j = 0; j < FA16_KT / 8; j++) {
+                    S[j][0] = S[j][1] = S[j][2] = S[j][3] = 0.f;
+                    // key 8 j + g, dims 32 qq .. 32 qq + 31 (64 bytes): product d's 4 of them as 2 words
+                    const uint4* kr = (const uint4*)&Kr[b][8 * j + g][32 * qq];
+                    uint4 kv0 = kr[0], kv1 = kr[1], kv2 = kr[2], kv3 = kr[3];
+                    uint32_t kw[16] = {kv0.x, kv0.y, kv0.z, kv0.w, kv1.x, kv1.y, kv1.z, kv1.w,
+                                       kv2.x, kv2.y, kv2.z, kv2.w, kv3.x, kv3.y, kv3.z, kv3.w};
+#pragma unroll
+                    for (int d = 0; d < HD / 16; d++) mma_f16(S[j], qf[d], kw[2 * d], kw[2 * d + 1]);
+                }
+                float tm[2] = {-INFINITY, -INFINITY};
+#pragma unroll
+                for (int j = 0; j < FA16_KT / 8; j++)
+#pragma unroll
+                    for (int c = 0; c < 4; c++) {
+                        int r = c >> 1, kk = 8 * j + 2 * qq + (c & 1), key = k0 + kk, dist = p[r] - key;
+                        float sc = -INFINITY;
+                        if (mine[r] && key >= ka && key < kb && key <= p[r] && key >= lo[r]) {
+                            sc = S[j][c] * scale;
+                            if (relb && dist < REL) sc += relb[((size_t)row[r] * NH + h) * REL + dist];
+                        }
+                        S[j][c] = sc;
+                        tm[r] = fmaxf(tm[r], sc);
+                    }
+                float f[2];
+#pragma unroll
+                for (int r = 0; r < 2; r++) {
+                    tm[r] = fmaxf(tm[r], __shfl_xor_sync(0xffffffff, tm[r], 1));
+                    tm[r] = fmaxf(tm[r], __shfl_xor_sync(0xffffffff, tm[r], 2));
+                    float mn = fmaxf(m[r], tm[r]);
+                    f[r] = mn == -INFINITY ? 1.f : expf(m[r] - mn);
+                    m[r] = mn;
+                }
+                float ps2[2] = {0.f, 0.f};
+#pragma unroll
+                for (int j = 0; j < FA16_KT / 8; j++)
+#pragma unroll
+                    for (int c = 0; c < 4; c++) {
+                        int r = c >> 1;
+                        float e = S[j][c] == -INFINITY ? 0.f : expf(S[j][c] - m[r]);
+                        ps2[r] += e;
+                        S[j][c] = e;
+                    }
+#pragma unroll
+                for (int r = 0; r < 2; r++) {
+                    ps2[r] += __shfl_xor_sync(0xffffffff, ps2[r], 1);
+                    ps2[r] += __shfl_xor_sync(0xffffffff, ps2[r], 2);
+                    l[r] = l[r] * f[r] + ps2[r];
+                }
+#pragma unroll
+                for (int d = 0; d < HD / 8; d++) O[d][0] *= f[0], O[d][1] *= f[0], O[d][2] *= f[1], O[d][3] *= f[1];
+#pragma unroll
+                for (int s2 = 0; s2 < FA16_KT / 16; s2++) {
+                    uint4 pa = make_uint4(pack_h2(S[2 * s2][0], S[2 * s2][1]), pack_h2(S[2 * s2][2], S[2 * s2][3]),
+                                          pack_h2(S[2 * s2 + 1][0], S[2 * s2 + 1][1]),
+                                          pack_h2(S[2 * s2 + 1][2], S[2 * s2 + 1][3]));
+                    // the values' dims permuted as fa8's: lane g's dims 16 g .. 16 g + 15 (32 bytes) of each key
+                    int k1 = 16 * s2 + 2 * qq;
+                    const uint4* r0 = (const uint4*)&Vr[b][k1][16 * g];
+                    const uint4* r1 = (const uint4*)&Vr[b][k1 + 1][16 * g];
+                    const uint4* r8 = (const uint4*)&Vr[b][k1 + 8][16 * g];
+                    const uint4* r9 = (const uint4*)&Vr[b][k1 + 9][16 * g];
+                    uint4 a0 = r0[0], a1 = r0[1], c0 = r1[0], c1 = r1[1], e0 = r8[0], e1 = r8[1], f0 = r9[0], f1 = r9[1];
+                    uint32_t w0[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+                    uint32_t w1[8] = {c0.x, c0.y, c0.z, c0.w, c1.x, c1.y, c1.z, c1.w};
+                    uint32_t w8[8] = {e0.x, e0.y, e0.z, e0.w, e1.x, e1.y, e1.z, e1.w};
+                    uint32_t w9[8] = {f0.x, f0.y, f0.z, f0.w, f1.x, f1.y, f1.z, f1.w};
+#pragma unroll
+                    for (int d = 0; d < HD / 8; d++) {
+                        const uint32_t sel = d % 2 ? 0x7632 : 0x5410;
+                        uint32_t b0 = __byte_perm(w0[d / 2], w1[d / 2], sel), b1 = __byte_perm(w8[d / 2], w9[d / 2], sel);
                         mma_f16(O[d], pa, b0, b1);
                     }
                 }
