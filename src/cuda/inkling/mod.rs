@@ -86,7 +86,7 @@ const EXP_R1: usize = 8;
 /// Decode attention's key splits (ASPLIT in the kernels)
 const ASPLIT: usize = 16;
 /// Decode steps' flash attention (kernels/inkling.cu fa): key splits of a full visit, of a sliding one
-const FA_SPLITS: usize = 128;
+const FA_SPLITS: usize = 64;
 const FA_SPLITS_RING: usize = 8;
 /// Query heads a key/value head serves
 pub const GROUP: usize = NH / NKV;
@@ -913,6 +913,12 @@ const KERNELS: &[&str] = &[
     "tc_seg_r1_k8",
     "tc_seg_r1_k16",
     "tc_seg_r1_k32",
+    "tc_r1_k4_t2",
+    "tc_r1_k8_t2",
+    "tc_r1_k16_t2",
+    "tc_seg_r1_k4_t2",
+    "tc_seg_r1_k8_t2",
+    "tc_seg_r1_k16_t2",
     "gemv_t1",
     "gemv_t2",
     "gemv_t4",
@@ -1252,7 +1258,9 @@ impl Model {
         };
         let per_pos = full_visits * slots * 2 * KROW + ds_pos;
         let (free, _) = cudarc::driver::result::mem_get_info()?;
-        let room = free.saturating_sub(RESERVE + conv_bytes + ring_bytes + ds_fixed);
+        let reserve =
+            std::env::var("QWENNY_RESERVE_MB").ok().and_then(|v| v.parse::<usize>().ok()).map_or(RESERVE, |m| m << 20);
+        let room = free.saturating_sub(reserve + conv_bytes + ring_bytes + ds_fixed);
         let fits = (room / per_pos) / 256 * 256;
         ensure!(fits >= 1024, "the caches of {slots} slots do not fit: {:.1} GiB free", free as f64 / 1073741824.0);
         let ctx = max_ctx.min(fits);
@@ -1365,7 +1373,14 @@ impl Model {
 
     fn gemv_seg(&self, l: &SegList, n: usize) -> Result<()> {
         let t = self.p(&l.table);
-        self.go(&format!("tc_seg_r1_k{}", l.ks), (l.blocks, n.div_ceil(8), 1), 32 * l.ks, &[A::P(t), A::I(n as i32)])
+        // more than 8 tokens: 16 a block (the weights read once for them)
+        let (sfx, per) = if n > 8 && l.ks < 32 { ("_t2", 16) } else { ("", 8) };
+        self.go(
+            &format!("tc_seg_r1_k{}{sfx}", l.ks),
+            (l.blocks, n.div_ceil(per), 1),
+            32 * l.ks,
+            &[A::P(t), A::I(n as i32)],
+        )
     }
 
     /// One visit on the decode path (n <= DEC_TOK): as `visit`, in fused kernels
@@ -1442,6 +1457,8 @@ impl Model {
                 A::I(l.full as i32),
                 A::P(ts),
                 A::P(tp),
+                A::P(rp),
+                A::P(if std::env::var_os("QWENNY_DEC_ATTN").is_some() { P(0) } else { self.p(&b.relb) }),
             ],
         )?;
         let (part, sink, g, att, o) = (self.p(&b.dpart), self.p(&b.sink), self.p(&b.g), self.p(&b.att), self.p(&b.o));
@@ -1469,8 +1486,8 @@ impl Model {
         } else {
             // flash attention over the cache, the keys split FA_SPLITS ways (fixed for the step's graph: the split's
             // key range comes from the positions), the splits merged with the sink and the output gate
+            // (the relative biases from dec_qkv_h)
             let relb = self.p(&b.relb);
-            self.go("attn_relb", (n, NH, 1), 256, &[A::P(rel), A::P(rp), A::P(relb)])?;
             let z = if l.full { FA_SPLITS } else { FA_SPLITS_RING };
             let args = [
                 A::P(q),
@@ -1782,7 +1799,8 @@ impl Model {
         // hundred at least), 8 for the long rows, never more than the 16-column tiles
         let tiles = rows.div_ceil(16);
         let ks = k_split(tiles, cols);
-        self.go(&format!("tc_r1_k{ks}"), (tiles, n.div_ceil(8), 1), 32 * ks, &args)
+        let (sfx, per) = if n > 8 && ks < 32 { ("_t2", 16) } else { ("", 8) };
+        self.go(&format!("tc_r1_k{ks}{sfx}"), (tiles, n.div_ceil(per), 1), 32 * ks, &args)
     }
 
     /// The f32 products for row-major bf16 matrices (the drafter's context projections and head)
@@ -2458,7 +2476,8 @@ impl Engine for Model {
             self.launch_step()?;
             return p.collect(&self.s, format!("step of {:4} tokens", self.st.n));
         }
-        self.graphs.run(&self.s, self.st.n, self.st.shape(), || self.launch_step())
+        self.graphs.run(&self.s, self.st.n, self.st.shape(), || self.launch_step())?;
+        Ok(())
     }
 
     fn logits(&self) -> Result<Vec<f32>> {
