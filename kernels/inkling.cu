@@ -2872,6 +2872,22 @@ extern "C" __global__ void __launch_bounds__(32 * GROUP) fa8(const float* q, con
                     for (int d = 0; d < HD / 16; d++) mma_f16(S[j], qf[d], i8_h2(kw[d], 0, 0x5410), i8_h2(kw[d], 0, 0x5432));
                 }
                 float tm[2] = {-INFINITY, -INFINITY};
+                // a tile inside every row's range (all its keys visible, none in the relative bias's reach): no masks
+                // (rows of other slots get scores too: never written)
+                bool inner = k0 >= ka && k0 + FA_KT <= kb;
+#pragma unroll
+                for (int r = 0; r < 2; r++)
+                    inner = inner && (!mine[r] || (k0 >= lo[r] && k0 + FA_KT - 1 <= p[r] - (relb ? REL : 0)));
+                if (__all_sync(0xffffffff, inner)) {
+#pragma unroll
+                    for (int j = 0; j < FA_KT / 8; j++)
+#pragma unroll
+                        for (int c = 0; c < 4; c++) {
+                            float sc = S[j][c] * ksc[b][8 * j + 2 * qq + (c & 1)] * scale;
+                            S[j][c] = sc;
+                            tm[c >> 1] = fmaxf(tm[c >> 1], sc);
+                        }
+                } else {
 #pragma unroll
                 for (int j = 0; j < FA_KT / 8; j++)
 #pragma unroll
@@ -2885,6 +2901,7 @@ extern "C" __global__ void __launch_bounds__(32 * GROUP) fa8(const float* q, con
                         S[j][c] = sc;
                         tm[r] = fmaxf(tm[r], sc);
                     }
+                }
                 float f[2];
 #pragma unroll
                 for (int r = 0; r < 2; r++) {
