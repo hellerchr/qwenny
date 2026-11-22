@@ -97,6 +97,10 @@ pub struct DSpark {
     anchor: CudaSlice<i32>,
     p0: CudaSlice<i32>,
     bslot: CudaSlice<i32>,
+    /// per block row its slot and P - 1, and fa8's split partials (the full layer)
+    rslot: CudaSlice<i32>,
+    rpos: CudaSlice<i32>,
+    fpart: CudaSlice<f32>,
     prev: CudaSlice<i32>,
     drafts: CudaSlice<i32>,
     /// most sequences drafted at once
@@ -108,6 +112,9 @@ enum W1 {
     Dev(CudaSlice<u16>),
     Host(crate::cuda::vmm::HostMapped),
 }
+
+/// fa8's key splits for the full layer's context
+const DS_SPLITS: usize = 32;
 
 impl DSpark {
     /// The drafter in `dir`/mtp.safetensors for `slots` sequences (its caches later: alloc_caches)
@@ -248,6 +255,9 @@ impl DSpark {
             anchor: zi(bmax)?,
             p0: zi(bmax)?,
             bslot: zi(bmax)?,
+            rslot: zi(rows)?,
+            rpos: zi(rows)?,
+            fpart: z(rows * NH * DS_SPLITS * (HD + 2))?,
             prev: zi(bmax)?,
             drafts: zi(bmax * DRAFTS)?,
             bmax,
@@ -351,6 +361,9 @@ impl DSpark {
         put(s, &seqs.iter().map(|q| q.2 as i32).collect::<Vec<_>>(), &self.anchor)?;
         put(s, &seqs.iter().map(|q| q.3 as i32).collect::<Vec<_>>(), &self.p0)?;
         put(s, &seqs.iter().map(|q| q.1 as i32).collect::<Vec<_>>(), &self.bslot)?;
+        // per block row: its sequence's slot and P - 1 (fa8's rows see the context before the block)
+        put(s, &seqs.iter().flat_map(|q| [q.1 as i32; BLOCK]).collect::<Vec<_>>(), &self.rslot)?;
+        put(s, &seqs.iter().flat_map(|q| [q.3 as i32 - 1; BLOCK]).collect::<Vec<_>>(), &self.rpos)?;
         put(s, &seqs.iter().map(|q| q.2 as i32).collect::<Vec<_>>(), &self.prev)?;
         let rows = nb * BLOCK;
         let (x, xn) = (p(&self.x), p(&self.xn));
@@ -379,23 +392,49 @@ impl DSpark {
                 256,
                 &[A::P(q), A::P(k), A::P(w(&dl.qn)), A::P(w(&dl.kn)), A::P(pi(&self.p0))],
             )?;
-            m.go(
-                "ds_attn",
-                (rows, NH, 1),
-                128,
-                &[
+            if i == 1 && std::env::var_os("QWENNY_DS_ATTN").is_none() {
+                // the full layer over a long context: flash attention over its cache in DS_SPLITS splits (rows at
+                // P - 1), merged with the block's own keys
+                let fargs = [
                     A::P(q),
-                    A::P(k),
-                    A::P(v),
                     A::P(P::of(s, &dl.ck)),
                     A::P(P::of(s, &dl.cv)),
                     A::I(dl.len as i32),
-                    A::I((i != 1) as i32),
-                    A::P(pi(&self.bslot)),
-                    A::P(pi(&self.p0)),
-                    A::P(att),
-                ],
-            )?;
+                    A::I(0),
+                    A::P(P(0)),
+                    A::P(P(0)),
+                    A::P(P(0)),
+                    A::P(p(&self.fpart)),
+                    A::P(pi(&self.rslot)),
+                    A::P(pi(&self.rpos)),
+                    A::I(rows as i32),
+                ];
+                m.go("fa8", (rows.div_ceil(16), super::NKV, DS_SPLITS), 32 * super::GROUP, &fargs)?;
+                m.go(
+                    "ds_fa_combine",
+                    (rows, NH, 1),
+                    HD,
+                    &[A::P(p(&self.fpart)), A::I(DS_SPLITS as i32), A::P(q), A::P(k), A::P(v), A::P(att)],
+                )?;
+            } else {
+                m.go(
+                    "ds_attn",
+                    (rows, NH, 1),
+                    128,
+                    &[
+                        A::P(q),
+                        A::P(k),
+                        A::P(v),
+                        A::P(P::of(s, &dl.ck)),
+                        A::P(P::of(s, &dl.cv)),
+                        A::I(dl.len as i32),
+                        A::I((i != 1) as i32),
+                        A::P(pi(&self.bslot)),
+                        A::P(pi(&self.p0)),
+                        A::P(att),
+                    ],
+                )?;
+            }
             m.mm(att, &dl.wo, x, rows, H, QW, true)?;
             m.rmsnorm(x, Some(&dl.post_norm), xn, rows)?;
             m.mm(xn, &dl.gate, g, rows, FF, H, false)?;

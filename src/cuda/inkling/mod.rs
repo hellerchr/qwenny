@@ -37,7 +37,7 @@ use std::{cell::RefCell, collections::HashMap, fs, path::Path, sync::Arc};
 
 const H: usize = 2304;
 const NH: usize = 24;
-const NKV: usize = 8;
+pub const NKV: usize = 8;
 const HD: usize = 128;
 const KVD: usize = NKV * HD;
 const QW: usize = NH * HD;
@@ -85,6 +85,11 @@ const NSB: usize = H / 128;
 const EXP_R1: usize = 8;
 /// Decode attention's key splits (ASPLIT in the kernels)
 const ASPLIT: usize = 16;
+/// Decode steps' flash attention (kernels/inkling.cu fa): key splits of a full visit, of a sliding one
+const FA_SPLITS: usize = 128;
+const FA_SPLITS_RING: usize = 8;
+/// Query heads a key/value head serves
+pub const GROUP: usize = NH / NKV;
 /// Finished blocks between layers at most (inputs of layers 0, 6, 12, 18) plus the previous pass's messages' sources
 const MAXB: usize = 6;
 
@@ -109,6 +114,7 @@ enum A {
     F(f32),
     U(u64),
     E(EditArg),
+    G(GateArg),
 }
 
 /// The edits of a visit an adapter may hold, in the engine's order
@@ -513,7 +519,19 @@ struct Gate {
     down: Tc,
     forget: Tc,
     gain: Tc,
+    /// the same row-major (bf16) for the decode path's fused gates (kernels/inkling.cu sp_gates)
+    rm: [CudaSlice<u16>; 3],
 }
+
+/// kernels/inkling.cu GateW: per gate of a sp_gates launch its down, forget and gain matrices (row-major bf16)
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GateArg {
+    down: [u64; 3],
+    forget: [u64; 3],
+    gain: [u64; 3],
+}
+unsafe impl cudarc::driver::DeviceRepr for GateArg {}
 
 /// A key or value projection's short convolution: static taps [C][1][4], or the full layers' static [4][C] plus the
 /// per-token taps' projection [NKV * 4][H]
@@ -588,6 +606,11 @@ impl Layer {
                     down: t(&format!("controllers.{n}.down_weight"), GATE_RANK, 2 * H)?,
                     forget: t(&format!("controllers.{n}.forget_weight"), H, GATE_RANK)?,
                     gain: t(&format!("controllers.{n}.gain_weight"), H, GATE_RANK)?,
+                    rm: [
+                        b(&format!("controllers.{n}.down_weight"), &[GATE_RANK, 2 * H])?,
+                        b(&format!("controllers.{n}.forget_weight"), &[H, GATE_RANK])?,
+                        b(&format!("controllers.{n}.gain_weight"), &[H, GATE_RANK])?,
+                    ],
                 })
             };
             Some([g("attn")?, g("k")?, g("v")?, g("mlp")?])
@@ -671,7 +694,6 @@ fn k_split(tiles: usize, cols: usize) -> usize {
 
 struct DecSegs {
     qkv: SegList,
-    gates: Option<[SegList; 4]>,
 }
 
 /// One product of a SegList: (weight, its format flag: 2 for Q8_0), input, output (device pointers), rows, columns,
@@ -761,9 +783,6 @@ struct Bufs {
     /// the attention's split partials [DEC_TOK][NH][ASPLIT][HD + 2]
     dx: CudaSlice<f32>,
     dain: CudaSlice<f32>,
-    dgin: CudaSlice<f32>,
-    dgd: CudaSlice<f32>,
-    dfg: CudaSlice<f32>,
     ddyn: CudaSlice<f32>,
     dpart: CudaSlice<f32>,
     /// the split kernels' row partials [2][DEC_TOK][NSB][32] and their barriers [DEC_TOK][2] (u32, zeroed)
@@ -771,6 +790,8 @@ struct Bufs {
     sp_bar: CudaSlice<f32>,
     /// the fused router's partials [DEC_TOK][NSB][NE]
     rpart: CudaSlice<f32>,
+    /// sp_gates' partial sums [3 DEC_TOK][NSB][2 GATE_RANK + 2]
+    gpart: CudaSlice<f32>,
     /// a multi-token decode step's expert plan (dec_route): distinct experts, their first pairs, the pairs by
     /// expert, the count
     uexp: CudaSlice<i32>,
@@ -899,13 +920,16 @@ const KERNELS: &[&str] = &[
     "gemv_t16",
     "dec_attn",
     "dec_attn_out",
+    "fa",
+    "fa8",
+    "fa_combine",
+    "ds_fa_combine",
     "dec_route",
     "sp_pre",
     "sp_post_attn",
     "sp_mlp_out",
     "sp_msgs",
-    "sp_gate_in",
-    "sp_gate_mix",
+    "sp_gates",
     "edit_rows",
     "dec_qkv_h",
     "item_up_fp4",
@@ -1155,14 +1179,12 @@ impl Model {
             outn: z(MAX_OUT * H)?,
             dx: z(3 * DEC_TOK * H)?,
             dain: z(3 * DEC_TOK * H)?,
-            dgin: z(3 * DEC_TOK * 2 * H)?,
-            dgd: z(3 * DEC_TOK * GATE_RANK)?,
-            dfg: z(6 * DEC_TOK * H)?,
             ddyn: z(DEC_TOK * 2 * NKV * CONVK)?,
-            dpart: z(DEC_TOK * NH * ASPLIT * (HD + 2))?,
+            dpart: z(DEC_TOK * NH * FA_SPLITS.max(ASPLIT) * (HD + 2))?,
             sp_part: z(2 * 3 * DEC_TOK * NSB * 32)?,
             sp_bar: z(2 * 3 * DEC_TOK)?,
             rpart: z(DEC_TOK * NSB * NE)?,
+            gpart: z(3 * DEC_TOK * NSB * (2 * GATE_RANK + 2))?,
             uexp: s.alloc_zeros::<i32>(NE)?,
             ustart: s.alloc_zeros::<i32>(NE + 1)?,
             upair: s.alloc_zeros::<i32>(DEC_TOK * TOPK)?,
@@ -1338,38 +1360,7 @@ impl Model {
             qkv.push(SegDef(w(kp), xk, p(&b.ddyn), NKV * CONVK, H, H, tw));
             qkv.push(SegDef(w(vp), xv, p(&b.ddyn).f(NKV * CONVK), NKV * CONVK, H, H, tw));
         }
-        let gates = match (&l.gates, msgs) {
-            (Some(g), true) => {
-                let (gin, gd, fg) = (p(&b.dgin), p(&b.dgd), p(&b.dfg));
-                let down = |i: usize, gate: &Gate| {
-                    SegDef(
-                        w(&gate.down),
-                        gin.f(i * DEC_TOK * 2 * H),
-                        gd.f(i * DEC_TOK * GATE_RANK),
-                        GATE_RANK,
-                        2 * H,
-                        2 * H,
-                        GATE_RANK,
-                    )
-                };
-                let fgs = |i: usize, gate: &Gate| {
-                    let x = gd.f(i * DEC_TOK * GATE_RANK);
-                    [
-                        SegDef(w(&gate.forget), x, fg.f(2 * i * nh), H, GATE_RANK, GATE_RANK, H),
-                        SegDef(w(&gate.gain), x, fg.f((2 * i + 1) * nh), H, GATE_RANK, GATE_RANK, H),
-                    ]
-                };
-                let qkv_fg: Vec<SegDef> = (0..3).flat_map(|i| fgs(i, &g[i])).collect();
-                Some([
-                    seg_list(s, &[down(0, &g[0]), down(1, &g[1]), down(2, &g[2])])?,
-                    seg_list(s, &qkv_fg)?,
-                    seg_list(s, &[down(0, &g[3])])?,
-                    seg_list(s, &fgs(0, &g[3]))?,
-                ])
-            }
-            _ => None,
-        };
-        Ok(DecSegs { qkv: seg_list(s, &qkv)?, gates })
+        Ok(DecSegs { qkv: seg_list(s, &qkv)? })
     }
 
     fn gemv_seg(&self, l: &SegList, n: usize) -> Result<()> {
@@ -1384,7 +1375,7 @@ impl Model {
         let d = v.dec.as_ref().context("no decode tables")?;
         let (ts, tp) = self.tok();
         let (h, blocks, msg) = (self.p(&b.h), self.p(&b.blocks), self.p(&b.msg));
-        let (dx, dain, dgin, dfg) = (self.p(&b.dx), self.p(&b.dain), self.p(&b.dgin), self.p(&b.dfg));
+        let (dx, dain) = (self.p(&b.dx), self.p(&b.dain));
         let stride = (MAX_TOK * H) as u64;
         let (nh, dnh) = (n * H, DEC_TOK * H);
         let norms: Vec<P> = l.in_norm.iter().map(|x| self.p(x)).collect();
@@ -1394,28 +1385,19 @@ impl Model {
         self.split("sp_pre", 1, n, 32, &pa)?;
         if msgs {
             // the q/k/v gates (a sliding layer's three gates share its one mix) and the norms
-            let g = d.gates.as_ref().context("messages without gates")?;
             let hstride = if l.full { dnh as u64 } else { 0 };
+            let ga = self.gate_arg(&l.gates.as_ref().context("messages without gates")?[..3]);
             self.split(
-                "sp_gate_in",
+                "sp_gates",
                 3,
                 n,
-                32,
-                &[A::P(dain), A::U(hstride), A::P(msg), A::U(nh as u64), A::P(dgin), A::I(n as i32)],
-            )?;
-            self.gemv_seg(&g[0], n)?;
-            self.gemv_seg(&g[1], n)?;
-            self.split(
-                "sp_gate_mix",
-                3,
-                n,
-                32,
+                128,
                 &[
                     A::P(dain),
                     A::U(hstride),
                     A::P(msg),
                     A::U(nh as u64),
-                    A::P(dfg),
+                    A::G(ga),
                     A::P(norms[0]),
                     A::P(norms[1]),
                     A::P(norms[2]),
@@ -1424,6 +1406,7 @@ impl Model {
                     A::P(P(0)),
                     A::P(P(0)),
                     A::P(P(0)),
+                    A::P(self.p(&b.gpart)),
                 ],
             )?;
         }
@@ -1462,26 +1445,50 @@ impl Model {
             ],
         )?;
         let (part, sink, g, att, o) = (self.p(&b.dpart), self.p(&b.sink), self.p(&b.g), self.p(&b.att), self.p(&b.o));
-        let sp = ASPLIT;
-        self.go(
-            "dec_attn",
-            (n, NKV, sp),
-            128,
-            &[
+        if std::env::var_os("QWENNY_DEC_ATTN").is_some() {
+            let sp = ASPLIT;
+            self.go(
+                "dec_attn",
+                (n, NKV, sp),
+                128,
+                &[
+                    A::P(q),
+                    A::P(ck),
+                    A::P(cv),
+                    A::I(len),
+                    A::I(!l.full as i32),
+                    A::P(rel),
+                    A::P(rp),
+                    A::P(part),
+                    A::P(ts),
+                    A::P(tp),
+                ],
+            )?;
+            let sp = sp as i32;
+            self.go("dec_attn_out", (n, NH, 1), HD, &[A::P(part), A::P(sink), A::P(g), A::P(att), A::I(sp)])?;
+        } else {
+            // flash attention over the cache, the keys split FA_SPLITS ways (fixed for the step's graph: the split's
+            // key range comes from the positions), the splits merged with the sink and the output gate
+            let relb = self.p(&b.relb);
+            self.go("attn_relb", (n, NH, 1), 256, &[A::P(rel), A::P(rp), A::P(relb)])?;
+            let z = if l.full { FA_SPLITS } else { FA_SPLITS_RING };
+            let args = [
                 A::P(q),
                 A::P(ck),
                 A::P(cv),
                 A::I(len),
                 A::I(!l.full as i32),
-                A::P(rel),
-                A::P(rp),
+                A::P(relb),
+                A::P(sink),
+                A::P(att),
                 A::P(part),
                 A::P(ts),
                 A::P(tp),
-            ],
-        )?;
-        let sp = sp as i32;
-        self.go("dec_attn_out", (n, NH, 1), HD, &[A::P(part), A::P(sink), A::P(g), A::P(att), A::I(sp)])?;
+                A::I(n as i32),
+            ];
+            self.go(if l.full { "fa8" } else { "fa" }, (n.div_ceil(16), NKV, z), 32 * GROUP, &args)?;
+            self.go("fa_combine", (n, NH, 1), HD, &[A::P(part), A::I(z as i32), A::P(sink), A::P(g), A::P(att)])?;
+        }
         self.mm(att, &l.wo, o, n, H, QW, false)?;
         let boundary = v.layer.is_multiple_of(BLOCK);
         ensure!(!boundary || nb < 4, "{nb} blocks before layer {}", v.layer);
@@ -1524,14 +1531,11 @@ impl Model {
             nb += 1;
         }
         if msgs {
-            let g = d.gates.as_ref().unwrap();
             let m3 = msg.f(3 * nh);
-            self.split("sp_gate_in", 1, n, 32, &[A::P(min), A::U(0), A::P(m3), A::U(0), A::P(dgin), A::I(n as i32)])?;
-            self.gemv_seg(&g[2], n)?;
-            self.gemv_seg(&g[3], n)?;
+            let ga = self.gate_arg(&l.gates.as_ref().context("messages without gates")?[3..]);
             // with the router: 4 warps a block
             self.split(
-                "sp_gate_mix",
+                "sp_gates",
                 1,
                 n,
                 128,
@@ -1540,7 +1544,7 @@ impl Model {
                     A::U(0),
                     A::P(m3),
                     A::U(0),
-                    A::P(dfg),
+                    A::G(ga),
                     A::P(pn),
                     A::P(P(0)),
                     A::P(P(0)),
@@ -1549,6 +1553,7 @@ impl Model {
                     A::P(router),
                     A::P(rpart),
                     A::P(rl),
+                    A::P(self.p(&b.gpart)),
                 ],
             )?;
         }
@@ -1696,6 +1701,17 @@ impl Model {
         self.go(name, (NSB, n, g), threads, &a)
     }
 
+    /// sp_gates' matrices of `gates` (1 to 3)
+    fn gate_arg(&self, gates: &[Gate]) -> GateArg {
+        let mut a = GateArg { down: [0; 3], forget: [0; 3], gain: [0; 3] };
+        for (i, g) in gates.iter().enumerate() {
+            a.down[i] = self.p(&g.rm[0]).0;
+            a.forget[i] = self.p(&g.rm[1]).0;
+            a.gain[i] = self.p(&g.rm[2]).0;
+        }
+        a
+    }
+
     /// The embedding table's device address (on the device or host memory mapped)
     fn embed_p(&self) -> P {
         match &self.embed_host {
@@ -1731,6 +1747,7 @@ impl Model {
                 A::F(v) => l.arg(v),
                 A::U(v) => l.arg(v),
                 A::E(v) => l.arg(v),
+                A::G(v) => l.arg(v),
             };
         }
         unsafe { l.launch(cfg(grid, block)) }?;
@@ -1905,24 +1922,7 @@ impl Model {
         )?;
         self.mm(xq, &l.wsink, sink, n, NH, H, false)?;
         let rp = self.p(&l.relproj);
-        if self.one_slot && std::env::var_os("QWENNY_ATTN_KEYS").is_none() {
-            let relb = self.p(&b.relb);
-            self.go("attn_relb", (n, NH, 1), 256, &[A::P(rel), A::P(rp), A::P(relb)])?;
-            let args = [
-                A::P(q),
-                A::P(ck),
-                A::P(cv),
-                A::I(len),
-                A::I(1 - full),
-                A::P(relb),
-                A::P(sink),
-                A::P(att),
-                A::P(ts),
-                A::P(tp),
-                A::I(n as i32),
-            ];
-            self.go("attn_tile", (n.div_ceil(16), NH, 1), 32, &args)?;
-        } else {
+        if std::env::var_os("QWENNY_ATTN_KEYS").is_some() {
             let args = [
                 A::P(q),
                 A::P(ck),
@@ -1937,6 +1937,24 @@ impl Model {
                 A::P(tp),
             ];
             self.go("attention", (n, NH, 1), 128, &args)?;
+        } else {
+            let relb = self.p(&b.relb);
+            self.go("attn_relb", (n, NH, 1), 256, &[A::P(rel), A::P(rp), A::P(relb)])?;
+            let args = [
+                A::P(q),
+                A::P(ck),
+                A::P(cv),
+                A::I(len),
+                A::I(1 - full),
+                A::P(relb),
+                A::P(sink),
+                A::P(att),
+                A::P(P(0)),
+                A::P(ts),
+                A::P(tp),
+                A::I(n as i32),
+            ];
+            self.go(if l.full { "fa8" } else { "fa" }, (n.div_ceil(16), NKV, 1), 32 * GROUP, &args)?;
         }
         self.mm(xq, &l.wg, g, n, QW, H, false)?;
         self.go("gate_sigmoid", (n, 1, 1), 256, &[A::P(att), A::P(g)])?;
