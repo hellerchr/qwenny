@@ -2748,12 +2748,13 @@ extern "C" __global__ void __launch_bounds__(32 * GROUP) fa8(const float* q, con
     __shared__ int pass_slot[16], pass_any;
     int t0 = blockIdx.x * 16, kv = blockIdx.y, z = blockIdx.z, Z = gridDim.z;
     int warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane >> 2, qq = lane & 3, h = kv * GROUP + warp;
-    int row[2] = {t0 + g, t0 + g + 8}, p[2], sl[2];
+    int row[2] = {t0 + g, t0 + g + 8}, p[2], sl[2], lo[2];
 #pragma unroll
     for (int j = 0; j < 2; j++) {
         bool ok = row[j] < n;
         p[j] = ok ? tok_pos[row[j]] : -1;
         sl[j] = ok ? tok_slot[row[j]] : -1;
+        lo[j] = sliding ? max(0, p[j] - WIN + 1) : 0;
     }
     if (threadIdx.x == 0) {
         int k = 0, last = -2;
@@ -2770,7 +2771,7 @@ extern "C" __global__ void __launch_bounds__(32 * GROUP) fa8(const float* q, con
                 int t = t0 + i;
                 if (t < n && tok_slot[t] == pass_slot[ps]) {
                     int pp = tok_pos[t];
-                    kmin = min(kmin, 0), kmax = max(kmax, pp);
+                    kmin = min(kmin, sliding ? max(0, pp - WIN + 1) : 0), kmax = max(kmax, pp);
                 }
             }
             kmin &= ~(FA_KT - 1);
@@ -2811,13 +2812,17 @@ extern "C" __global__ void __launch_bounds__(32 * GROUP) fa8(const float* q, con
     for (int ps = 0; ps < 16; ps++) {
         int slot = pass_slot[ps];
         if (slot < 0) break;
-        int kmax = -1;
+        int kmin = 0x7fffffff, kmax = -1;
         for (int i = 0; i < 16; i++) {
             int t = t0 + i;
-            if (t < n && tok_slot[t] == slot) kmax = max(kmax, tok_pos[t]);
+            if (t < n && tok_slot[t] == slot) {
+                int pp = tok_pos[t];
+                kmin = min(kmin, sliding ? max(0, pp - WIN + 1) : 0), kmax = max(kmax, pp);
+            }
         }
-        int ntile = kmax / FA_KT + 1, per = (ntile + Z - 1) / Z;
-        int ka = z * per * FA_KT, kb = min(kmax + 1, ka + per * FA_KT);
+        kmin &= ~(FA_KT - 1);
+        int ntile = (kmax - kmin) / FA_KT + 1, per = (ntile + Z - 1) / Z;
+        int ka = kmin + z * per * FA_KT, kb = min(kmax + 1, ka + per * FA_KT);
         bool mine[2] = {sl[0] == slot, sl[1] == slot};
         float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f};
         float O[HD / 8][4];
@@ -2830,14 +2835,14 @@ extern "C" __global__ void __launch_bounds__(32 * GROUP) fa8(const float* q, con
             for (int c = threadIdx.x; c < FA_KT * 8; c += 32 * GROUP) {
                 int key = c / 8, ch = c % 8, kp = k0 + key;
                 bool ok = kp >= ka && kp < kb;
-                size_t r = (size_t)(ok ? kp : ka) * KROW;
+                size_t r = (size_t)((ok ? kp : ka) % len) * KROW;
                 cp_async16(&Kr[b][key][16 * ch], kh + r + kv * HD + 16 * ch, ok);
                 cp_async16(&Vr[b][key][16 * ch], vh + r + kv * HD + 16 * ch, ok);
             }
             for (int key = threadIdx.x; key < FA_KT; key += 32 * GROUP) {
                 int kp = k0 + key;
                 bool ok = kp >= ka && kp < kb;
-                size_t r = (size_t)(ok ? kp : ka) * KROW;
+                size_t r = (size_t)((ok ? kp : ka) % len) * KROW;
                 cp_async4(&ksc[b][key], kh + r + KVD + 4 * kv, ok);
                 cp_async4(&vsc[b][key], vh + r + KVD + 4 * kv, ok);
             }
@@ -2873,7 +2878,7 @@ extern "C" __global__ void __launch_bounds__(32 * GROUP) fa8(const float* q, con
                     for (int c = 0; c < 4; c++) {
                         int r = c >> 1, kk = 8 * j + 2 * qq + (c & 1), key = k0 + kk, dist = p[r] - key;
                         float sc = -INFINITY;
-                        if (mine[r] && key < kb && key <= p[r]) {
+                        if (mine[r] && key >= ka && key < kb && key <= p[r] && key >= lo[r]) {
                             sc = S[j][c] * ksc[b][kk] * scale;
                             if (relb && dist < REL) sc += relb[((size_t)row[r] * NH + h) * REL + dist];
                         }
@@ -3736,7 +3741,8 @@ extern "C" __global__ void __launch_bounds__(128) dec_qkv_h(float* q, const uint
                                                             const float* vraw, const float* dyn, const uint16_t* kw,
                                                             const uint16_t* vw, float* kstate, float* vstate, int8_t* ck,
                                                             int8_t* cv, int len, int full, const int* tok_slot,
-                                                            const int* tok_pos, const uint16_t* proj, float* relb) {
+                                                            const int* tok_pos, const uint16_t* proj, float* relb,
+                                                            int ring8) {
     int i = blockIdx.x, kv = blockIdx.y, warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     __shared__ float srel[GROUP][DREL];
     int p = tok_pos[i], slot = tok_slot[i];
@@ -3799,7 +3805,7 @@ extern "C" __global__ void __launch_bounds__(128) dec_qkv_h(float* q, const uint
     float km = fminf(QK_CLIP / (sqrtf(ks) + 1e-6f), 1.f), vm = rsqrtf(vs / HD + EPS);
     // into the cache: a sliding layer's f16, or a full one's int8 with the head's scales (kv_put's)
     float kq = kc * km, vq = vc * vm;
-    if (full) {
+    if (full || ring8) {
         // the head's largest |value| (the block is the head)
         __shared__ float mxr[2][4];
         float a = warp_max(fabsf(kq)), b = warp_max(fabsf(vq));

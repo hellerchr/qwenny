@@ -282,6 +282,8 @@ area() {
             kl_logits "Inkling 2 Mini GGUF" "$IREF/reference-gguf.safetensors" 0.3 --model=$INKG
             kl_logits "Inkling 2 Mini GGUF, chunks of 7" "$IREF/reference-gguf.safetensors" 0.3 7 --model=$INKG
             kl_logits "Inkling 2 Mini GGUF, chunks of 64" "$IREF/reference-gguf.safetensors" 0.3 64 --model=$INKG
+            # with int8 sliding rings (what a server takes when f16 ones leave less than its context: two slots of 170K)
+            QWENNY_RING8=1 kl_logits "Inkling 2 Mini GGUF, int8 rings" "$IREF/reference-gguf.safetensors" 0.3 7 --model=$INKG
             speccheck --model=$INKG
             # the DSpark drafter's drafts (1 to 7 a step) give the tokens of one token per step
             speccheck --model=$INK

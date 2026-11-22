@@ -839,6 +839,8 @@ pub struct Model {
     end: Vec<usize>,
     /// the step's tokens are one slot's (the prompt path's tile attention takes 16 tokens of a slot a warp)
     one_slot: bool,
+    /// the sliding rings int8 as the full layers' caches (rows of KROW bytes; else f16, KROW16)
+    ring8: bool,
     b: Bufs,
     /// decode-sized steps replay as CUDA graphs, one per step shape (every buffer is fixed; positions are read on
     /// the device)
@@ -1171,8 +1173,8 @@ impl Model {
             rl: z(n * NE)?,
             idx: s.alloc_zeros::<i32>(n * TOPK)?,
             wt: z(n * TOPK)?,
-            act: z(n * TOPK * FF)?,
-            y: z(n * TOPK * H)?,
+            act: z(DEC_TOK * TOPK * FF)?,
+            y: z(DEC_TOK * TOPK * H)?,
             gslot: s.alloc_zeros::<i32>(n * TOPK)?,
             gpair: s.alloc_zeros::<i32>(grp_tiles(n) * 8)?,
             giexp: s.alloc_zeros::<i32>(grp_items(n))?,
@@ -1180,7 +1182,7 @@ impl Model {
             gitn: s.alloc_zeros::<i32>(grp_items(n))?,
             gni: s.alloc_zeros::<i32>(1)?,
             gntt: s.alloc_zeros::<i32>(1)?,
-            gxp: s.alloc_zeros::<u64>(grp_tiles(n) * (H / 16) * 3 * 32)?,
+            gxp: s.alloc_zeros::<u64>(grp_tiles(n) * (H / 16) * 32)?,
             gy: z(grp_tiles(n) * 8 * 2 * FF)?,
             relb: z(n * NH * WIN)?,
             mo: z(n * H)?,
@@ -1242,6 +1244,7 @@ impl Model {
             visits: Vec::new(),
             end: vec![0; slots],
             one_slot: false,
+            ring8: false,
             b,
             graphs: Graphs::new(None),
             ds: None,
@@ -1258,7 +1261,8 @@ impl Model {
         let order = visit_order();
         let full_visits = order.iter().filter(|(l, _)| (l + 1).is_multiple_of(BLOCK)).count();
         let conv_bytes = order.len() * slots * CONV_RING * (2 * KVD + 2 * H) * 4;
-        let ring_bytes = (order.len() - full_visits) * slots * RING * 2 * KROW16;
+        // the sliding rings f16, or int8 as the full layers when f16 ones leave less than the context asked for
+        let rings = |row: usize| (order.len() - full_visits) * slots * RING * 2 * row;
         // the drafter: its full layer per position, its two sliding layers' rings
         let (ds_pos, ds_fixed) = match &model.ds {
             Some(_) => (slots * 2 * KROW, 2 * slots * dspark::WIN * 2 * KVD * 4),
@@ -1268,8 +1272,13 @@ impl Model {
         let (free, _) = cudarc::driver::result::mem_get_info()?;
         let reserve =
             std::env::var("QWENNY_RESERVE_MB").ok().and_then(|v| v.parse::<usize>().ok()).map_or(RESERVE, |m| m << 20);
-        let room = free.saturating_sub(reserve + conv_bytes + ring_bytes + ds_fixed);
-        let fits = (room / per_pos) / 256 * 256;
+        let fit = |row: usize| (free.saturating_sub(reserve + conv_bytes + rings(row) + ds_fixed) / per_pos) / 256 * 256;
+        model.ring8 = std::env::var_os("QWENNY_RING8").is_some()
+            || (fit(KROW16) < max_ctx && std::env::var_os("QWENNY_RING16").is_none());
+        let fits = fit(model.ring_row());
+        if model.ring8 {
+            eprintln!("inkling: int8 sliding rings (f16 ones leave {} positions a slot)", fit(KROW16));
+        }
         ensure!(fits >= 1024, "the caches of {slots} slots do not fit: {:.1} GiB free", free as f64 / 1073741824.0);
         let ctx = max_ctx.min(fits);
         if ctx < max_ctx {
@@ -1281,8 +1290,8 @@ impl Model {
             model.visits.push(Visit {
                 layer,
                 len,
-                k: s.alloc_zeros::<i8>(slots * len * if (layer + 1).is_multiple_of(BLOCK) { KROW } else { KROW16 })?,
-                v: s.alloc_zeros::<i8>(slots * len * if (layer + 1).is_multiple_of(BLOCK) { KROW } else { KROW16 })?,
+                k: s.alloc_zeros::<i8>(slots * len * if (layer + 1).is_multiple_of(BLOCK) { KROW } else { model.ring_row() })?,
+                v: s.alloc_zeros::<i8>(slots * len * if (layer + 1).is_multiple_of(BLOCK) { KROW } else { model.ring_row() })?,
                 conv: [
                     z(slots * CONV_RING * KVD)?,
                     z(slots * CONV_RING * KVD)?,
@@ -1467,6 +1476,7 @@ impl Model {
                 A::P(tp),
                 A::P(rp),
                 A::P(if std::env::var_os("QWENNY_DEC_ATTN").is_some() { P(0) } else { self.p(&b.relb) }),
+                A::I(self.ring8 as i32),
             ],
         )?;
         let (part, sink, g, att, o) = (self.p(&b.dpart), self.p(&b.sink), self.p(&b.g), self.p(&b.att), self.p(&b.o));
@@ -1511,7 +1521,7 @@ impl Model {
                 A::P(tp),
                 A::I(n as i32),
             ];
-            self.go(if l.full { "fa8" } else { "fa16" }, (n.div_ceil(16), NKV, z), 32 * GROUP, &args)?;
+            self.go(if l.full || self.ring8 { "fa8" } else { "fa16" }, (n.div_ceil(16), NKV, z), 32 * GROUP, &args)?;
             self.go("fa_combine", (n, NH, 1), HD, &[A::P(part), A::I(z as i32), A::P(sink), A::P(g), A::P(att)])?;
         }
         self.mm(att, &l.wo, o, n, H, QW, false)?;
@@ -1737,6 +1747,11 @@ impl Model {
         a
     }
 
+    /// Bytes of a position in a sliding ring
+    fn ring_row(&self) -> usize {
+        if self.ring8 { KROW } else { KROW16 }
+    }
+
     /// The embedding table's device address (on the device or host memory mapped)
     fn embed_p(&self) -> P {
         match &self.embed_host {
@@ -1938,7 +1953,7 @@ impl Model {
             "kv_put",
             (n, 1, 1),
             256,
-            &[A::P(kc), A::P(vc), A::P(ck), A::P(cv), A::I(len), A::I(1 - full), A::P(ts), A::P(tp)],
+            &[A::P(kc), A::P(vc), A::P(ck), A::P(cv), A::I(len), A::I(i32::from(!l.full && !self.ring8)), A::P(ts), A::P(tp)],
         )?;
         let (rel, sink, g, att, o) = (self.p(&b.rel), self.p(&b.sink), self.p(&b.g), self.p(&b.att), self.p(&b.o));
         self.mm(xq, &l.wr, rel, n, NH * DREL, H, false)?;
@@ -1983,7 +1998,7 @@ impl Model {
                 A::P(tp),
                 A::I(n as i32),
             ];
-            self.go(if l.full { "fa8" } else { "fa16" }, (n.div_ceil(16), NKV, 1), 32 * GROUP, &args)?;
+            self.go(if l.full || self.ring8 { "fa8" } else { "fa16" }, (n.div_ceil(16), NKV, 1), 32 * GROUP, &args)?;
         }
         self.mm(xq, &l.wg, g, n, QW, H, false)?;
         self.go("gate_sigmoid", (n, 1, 1), 256, &[A::P(att), A::P(g)])?;
@@ -2000,7 +2015,7 @@ impl Model {
         let e = &l.ex;
         let (w13, s13, f13) = (self.p(&e.w13.w), self.p(&e.w13.s), self.p(&e.w13.f));
         let (w2, s2, f2) = (self.p(&e.w2.w), self.p(&e.w2.s), self.p(&e.w2.f));
-        if std::env::var_os("QWENNY_MOE_PAIRS").is_some() {
+        if std::env::var_os("QWENNY_MOE_PAIRS").is_some() && n <= DEC_TOK {
             // (the products once per pair: the reference of the grouped ones)
             let (up, down) = (format!("moe_up_{}", e.fmt), format!("moe_down_{}", e.fmt));
             self.go(
@@ -2248,7 +2263,7 @@ impl Model {
 
     /// Bytes of a slot's recurrent state (state_parts), its seen set and its position
     fn state_bytes(&self) -> usize {
-        let rings = self.visits.iter().filter(|v| !v.full()).count() * 2 * WIN * KROW16;
+        let rings = self.visits.iter().filter(|v| !v.full()).count() * 2 * WIN * self.ring_row();
         let conv = self.visits.len() * CONV_RING * (2 * KVD + 2 * H) * 4;
         let ds = self.ds.as_ref().map_or(0, |d| d.caches().iter().skip(1).map(|c| 2 * c.2 * KVD * 4).sum());
         rings + conv + ds + VOCAB / 8 + 8
@@ -2261,7 +2276,7 @@ impl Model {
     /// rings as they are (pos % WIN)
     fn state_parts(&self, slot: usize, end: usize) -> (Vec<Part>, Vec<(usize, usize)>, usize) {
         let (mut parts, mut gaps, mut off) = (Vec::new(), Vec::new(), 0);
-        let row = KROW16;
+        let row = self.ring_row();
         let (a, n) = (end.saturating_sub(WIN), end.min(WIN));
         for v in self.visits.iter().filter(|v| !v.full()) {
             for c in [&v.k, &v.v] {
