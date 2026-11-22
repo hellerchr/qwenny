@@ -65,7 +65,7 @@ const RING: usize = WIN + MAX_TOK;
 const CONV_RING: usize = 32;
 /// Device memory left free beside the caches for the step's buffers' growth, cuBLAS-free kernels' local memory and
 /// the driver
-const RESERVE: usize = 768 << 20;
+const RESERVE: usize = 192 << 20;
 /// Most tiles of 8 slots the grouped experts of a prompt step of `n` tokens take (kernels/inkling.cu grp_plan: each
 /// expert's pairs padded to whole tiles) and most items (an expert and at most GRP_T8 = 4 of its tiles)
 /// 16-row tiles a warp of the grouped expert products takes (GRP_R in the kernels)
@@ -386,6 +386,21 @@ impl Tc {
     }
 }
 
+/// A bf16 matrix [rows][cols] as GGUF Q8_0 blocks (per 32 values of a row: d = max |x| / 127 as f16, q = round(x / d)):
+/// llama.cpp's quantize_row_q8_0
+fn q8_0_quantize(v: &[u16]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(v.len() / 32 * 34);
+    for blk in v.as_chunks::<32>().0 {
+        let x: Vec<f32> = blk.iter().map(|&b| f32::from_bits((b as u32) << 16)).collect();
+        let amax = x.iter().fold(0f32, |a, v| a.max(v.abs()));
+        let d = amax / 127.0;
+        let id = if d > 0.0 { 1.0 / d } else { 0.0 };
+        out.extend(half::f16::from_f32(d).to_le_bytes());
+        out.extend(x.iter().map(|v| (v * id).round() as i8 as u8));
+    }
+    out
+}
+
 /// One packed projection of all experts
 struct Packed {
     w: CudaSlice<u8>,
@@ -446,7 +461,7 @@ impl Experts {
             let (per, bytes) = t.block();
             let rb = cols / per * bytes;
             // vendor row r of an expert = GGUF row src(r)
-            let src = |r: usize| if interleave { if r % 2 == 0 { r / 2 } else { FF + r / 2 } } else { r };
+            let src = |r: usize| if interleave { if r.is_multiple_of(2) { r / 2 } else { FF + r / 2 } } else { r };
             match t {
                 Ty::NVFP4 => {
                     let (mut w_, mut s_) = (vec![0u8; NE * rows * cols / 2], vec![0u8; NE * rows * cols / 16]);
@@ -473,7 +488,7 @@ impl Experts {
                         for r in 0..rows {
                             let o = e * rows + r;
                             let at = (e * rows + src(r)) * rb;
-                            for (b, blk) in data[at..at + rb].chunks_exact(34).enumerate() {
+                            for (b, blk) in data[at..at + rb].as_chunks::<34>().0.iter().enumerate() {
                                 let sb = (o * cols / 32 + b) * 2;
                                 s_[sb..sb + 2].copy_from_slice(&blk[..2]);
                                 w_[o * cols + b * 32..o * cols + b * 32 + 32].copy_from_slice(&blk[2..]);
@@ -608,8 +623,8 @@ impl Layer {
     }
 }
 
-/// Bytes of a position's keys (or values) in a visit's cache: KVD int8 and an f32 scale per 16 of them (KROW in the kernels)
-const KROW: usize = KVD + 4 * (KVD / 16);
+/// Bytes of a position's keys (or values) in a visit's cache: KVD int8 and an f32 scale per head (KROW in the kernels)
+const KROW: usize = KVD + 4 * NKV;
 /// Bytes of a position's keys (or values) in a sliding visit's ring: KVD f16 (KROW16 in the kernels)
 const KROW16: usize = 2 * KVD;
 /// The caches of one layer visit: keys and values [slots][len][KROW] (len: the context, or the sliding ring) and the
@@ -774,8 +789,10 @@ pub struct Model {
     _m: Arc<CudaModule>,
     k: HashMap<&'static str, CudaFunction>,
     st: Step,
-    /// the embedding's rows as bytes: bf16, or (embed_q8) a GGUF's Q8_0 blocks
+    /// the embedding's rows as bytes: bf16 on the device, or (embed_q8) a GGUF's Q8_0 blocks in host memory mapped
+    /// for the device (a step reads a row a token: 2.4 KB over PCIe for 0.46 GiB more context)
     embed: CudaSlice<u8>,
+    embed_host: Option<crate::cuda::vmm::HostMapped>,
     embed_q8: bool,
     embed_norm: CudaSlice<u16>,
     final_q: CudaSlice<f32>,
@@ -1021,6 +1038,13 @@ impl Model {
             .filter_map(|e| e.ok().map(|e| e.path()))
             .find(|p| p.extension().is_some_and(|e| e == "gguf"));
         let w = Weights::open(&gguf.unwrap_or_else(|| dir.join("model-00001-of-00001.safetensors")))?;
+        let memlog = |what: &str| {
+            if std::env::var_os("QWENNY_MEMLOG").is_some() {
+                let (free, total) = cudarc::driver::result::mem_get_info().unwrap_or((0, 0));
+                eprintln!("mem: {what}: {:.3} GiB used", (total - free) as f64 / 1073741824.0);
+            }
+        };
+        memlog("context");
         let layers = (0..LAYERS)
             .map(|i| Layer::load(&s, &w, i, &k["tc_pack"]).with_context(|| format!("layer {i}")))
             .collect::<Result<Vec<_>>>()?;
@@ -1033,15 +1057,15 @@ impl Model {
                 msg_q.extend_from_slice(&src[r * H..(r + 1) * H]);
             }
         }
-        let (embed, embed_q8) = match &w.gg {
+        let (embed, embed_host, embed_q8) = match &w.gg {
             Some(_) => {
                 let (t, d, data, _) = w.gg("model.llm.embed.weight")?;
                 ensure!(t == crate::gguf::Ty::Q8_0 && d == [H, 201024], "token_embd: {t:?} {d:?}");
-                (s.clone_htod(data)?, true)
+                (s.alloc_zeros(16)?, Some(crate::cuda::vmm::HostMapped::new(&s, data)?), true)
             }
             None => {
                 let v = w.bf16_host("model.llm.embed.weight", &[201024, H])?;
-                (s.clone_htod(&v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?, false)
+                (s.clone_htod(&v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?, None, false)
             }
         };
         let embed_norm = w.bf16(&s, "model.llm.embed_norm.weight", &[H])?;
@@ -1080,6 +1104,7 @@ impl Model {
             _ => None,
         };
         drop(w);
+        memlog("weights");
 
         let z = |n: usize| -> Result<CudaSlice<f32>> { Ok(s.alloc_zeros::<f32>(n)?) };
         let n = MAX_TOK;
@@ -1157,12 +1182,14 @@ impl Model {
         )?;
 
         let edit_on = s.alloc_zeros::<f32>(slots)?;
+        memlog("buffers");
         let mut model = Model {
             s,
             _m: m,
             k,
             st,
             embed,
+            embed_host,
             embed_q8,
             embed_norm,
             final_q,
@@ -1188,6 +1215,7 @@ impl Model {
         if dir.join("mtp.safetensors").exists() && std::env::var_os("QWENNY_NO_DRAFTS").is_none() {
             model.ds = Some(dspark::DSpark::load(&model, dir, slots).context("the DSpark drafter")?);
         }
+        memlog("drafter");
         let s = model.s.clone();
         let z = |n: usize| -> Result<CudaSlice<f32>> { Ok(s.alloc_zeros::<f32>(n)?) };
         // the caches: what fits of the context asked for
@@ -1197,7 +1225,7 @@ impl Model {
         let ring_bytes = (order.len() - full_visits) * slots * RING * 2 * KROW16;
         // the drafter: its full layer per position, its two sliding layers' rings
         let (ds_pos, ds_fixed) = match &model.ds {
-            Some(_) => (slots * 2 * KVD * 4, 2 * slots * dspark::WIN * 2 * KVD * 4),
+            Some(_) => (slots * 2 * KROW, 2 * slots * dspark::WIN * 2 * KVD * 4),
             None => (0, 0),
         };
         let per_pos = full_visits * slots * 2 * KROW + ds_pos;
@@ -1668,6 +1696,14 @@ impl Model {
         self.go(name, (NSB, n, g), threads, &a)
     }
 
+    /// The embedding table's device address (on the device or host memory mapped)
+    fn embed_p(&self) -> P {
+        match &self.embed_host {
+            Some(h) => P(h.ptr()),
+            None => self.p(&self.embed),
+        }
+    }
+
     fn p<T>(&self, b: &CudaSlice<T>) -> P {
         P::of(&self.s, b)
     }
@@ -2062,7 +2098,7 @@ impl Model {
         let nh = n * H;
         let b = &self.b;
         let (h, blocks) = (self.p(&b.h), self.p(&b.blocks));
-        let (ids, emb, en) = (self.p(&self.st.ids), self.p(&self.embed), self.p(&self.embed_norm));
+        let (ids, emb, en) = (self.p(&self.st.ids), self.embed_p(), self.p(&self.embed_norm));
         self.go("embed", (n, 1, 1), 256, &[A::P(ids), A::P(emb), A::I(self.embed_q8 as i32), A::P(en), A::P(h)])?;
         let blk = |i: usize| blocks.f(i * MAX_TOK * H);
         let copy = |src: P, dst: P| self.copy(src, dst, nh);
@@ -2159,7 +2195,7 @@ impl Model {
     /// Bytes a position of a slot holds in the full layers' caches (keys and values of the 8 full visits and of the
     /// drafter's full layer)
     fn pos_bytes(&self) -> usize {
-        self.visits.iter().filter(|v| v.full()).count() * 2 * KROW + usize::from(self.ds.is_some()) * 2 * KVD * 4
+        (self.visits.iter().filter(|v| v.full()).count() + usize::from(self.ds.is_some())) * 2 * KROW
     }
 
     /// Bytes of a slot's recurrent state (state_parts), its seen set and its position
@@ -2223,7 +2259,7 @@ impl Model {
         let mut caches: Vec<(u64, u64, usize, usize)> =
             self.visits.iter().filter(|v| v.full()).map(|v| (self.p(&v.k).0, self.p(&v.v).0, v.len, KROW)).collect();
         if let Some((k, v, len)) = self.ds.as_ref().and_then(|d| d.caches().first().copied()) {
-            caches.push((self.p(k).0, self.p(v).0, len, KVD * 4));
+            caches.push((self.p(k).0, self.p(v).0, len, KROW));
         }
         for (k, v, len, row) in caches {
             ensure!(from <= to && to <= len, "slot {slot}: positions {from}..{to} of {len}");

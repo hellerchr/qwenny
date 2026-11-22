@@ -4,7 +4,7 @@
 //! recurrent head drafts the 7 tokens one after another (`markov_head`, rnn_hidden), its logits the target's
 //! unembedding of the block's states plus a folded correction. As vLLM's and llama.cpp's DSpark (see the kernels'
 //! `ds_*`). Drafts are greedy; the target checks each, so what the drafter proposes never changes the output.
-use super::{A, DEC_TOK, H, HD, KVD, MAX_TOK, Model, NH, P, QW, Tc, VOCAB, Weights};
+use super::{A, DEC_TOK, H, HD, KROW, KVD, MAX_TOK, Model, NH, P, QW, Tc, VOCAB, Weights};
 use anyhow::{Context, Result, ensure};
 use cudarc::driver::{CudaSlice, CudaStream};
 use std::{path::Path, sync::Arc};
@@ -38,8 +38,9 @@ struct DLayer {
     up: Tc,
     down: Tc,
     /// context keys and values [slots][len][KVD] (len: the context, or a ring of WIN in the sliding layers 0 and 2)
-    ck: CudaSlice<f32>,
-    cv: CudaSlice<f32>,
+    /// context caches as bytes: the full layer's int8 rows (KROW), the sliding rings' f32
+    ck: CudaSlice<u8>,
+    cv: CudaSlice<u8>,
     len: usize,
 }
 
@@ -49,7 +50,7 @@ pub struct DSpark {
     norm: CudaSlice<u16>,
     head_norm: CudaSlice<u16>,
     layers: Vec<DLayer>,
-    w1: CudaSlice<u16>,
+    w1: W1,
     /// rnn_proj split: the [state | w1] columns [768][512], the [h | f] columns [768][4608], the bias
     wsp: CudaSlice<u16>,
     whf: CudaSlice<u16>,
@@ -102,14 +103,24 @@ pub struct DSpark {
     pub bmax: usize,
 }
 
+/// markov_w1's rows: on the device, or in host memory mapped for it
+enum W1 {
+    Dev(CudaSlice<u16>),
+    Host(crate::cuda::vmm::HostMapped),
+}
+
 impl DSpark {
     /// The drafter in `dir`/mtp.safetensors for `slots` sequences (its caches later: alloc_caches)
     pub fn load(m: &Model, dir: &Path, slots: usize) -> Result<Self> {
         let s = &m.s;
         let w = Weights::open(&dir.join("mtp.safetensors"))?;
         let b = |n: &str, shape: &[usize]| w.bf16(s, n, shape);
-        // the block's products on the tensor cores, as the target's
+        // the block's products on the tensor cores, as the target's; beside a GGUF target as Q8_0 (rounded from the
+        // bf16 weights: the drafts only propose, the target verifies them exactly; half the memory for its context)
         let t = |n: &str, rows: usize, cols: usize| -> Result<Tc> {
+            if m.embed_q8 {
+                return Tc::q8(s, &super::q8_0_quantize(&w.bf16_host(n, &[rows, cols])?), rows, cols);
+            }
             Tc::pack(s, &m.k["tc_pack"], &b(n, &[rows, cols])?, rows, cols)
         };
         let mut layers = Vec::new();
@@ -190,7 +201,17 @@ impl DSpark {
             norm: b("norm.weight", &[H])?,
             head_norm: b("markov_head.dflare_norm.weight", &[H])?,
             layers,
-            w1: b("markov_head.markov_w1.weight", &[VOCAB_PAD, R])?,
+            w1: match m.embed_q8 {
+                // beside a GGUF target in host memory mapped for the device: a draft step reads a row (512 bytes)
+                true => {
+                    let v = w.bf16_host("markov_head.markov_w1.weight", &[VOCAB_PAD, R])?;
+                    W1::Host(crate::cuda::vmm::HostMapped::new(
+                        s,
+                        &v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>(),
+                    )?)
+                }
+                false => W1::Dev(b("markov_head.markov_w1.weight", &[VOCAB_PAD, R])?),
+            },
             wsp: s.clone_htod(&sp)?,
             whf: s.clone_htod(&hf)?,
             rbias: b("markov_head.rnn_proj.bias", &[3 * R])?,
@@ -237,14 +258,15 @@ impl DSpark {
     pub fn alloc_caches(&mut self, s: &Arc<CudaStream>, slots: usize, ctx: usize) -> Result<()> {
         for (l, dl) in self.layers.iter_mut().enumerate() {
             dl.len = if l == 1 { ctx } else { WIN };
-            dl.ck = s.alloc_zeros(slots * dl.len * KVD)?;
-            dl.cv = s.alloc_zeros(slots * dl.len * KVD)?;
+            let row = if l == 1 { KROW } else { KVD * 4 };
+            dl.ck = s.alloc_zeros(slots * dl.len * row)?;
+            dl.cv = s.alloc_zeros(slots * dl.len * row)?;
         }
         Ok(())
     }
 
     /// The layers' context caches (keys, values, positions a slot): the full layer's first, then the sliding rings'
-    pub fn caches(&self) -> Vec<(&CudaSlice<f32>, &CudaSlice<f32>, usize)> {
+    pub fn caches(&self) -> Vec<(&CudaSlice<u8>, &CudaSlice<u8>, usize)> {
         [1, 0, 2].into_iter().filter_map(|l| self.layers.get(l)).map(|d| (&d.ck, &d.cv, d.len)).collect()
     }
 
@@ -304,9 +326,10 @@ impl DSpark {
                         A::P(p(&self.kraw)),
                         A::P(p(&self.vraw)),
                         A::P(w(&dl.knc)),
-                        A::P(p(&dl.ck)),
-                        A::P(p(&dl.cv)),
+                        A::P(P::of(s, &dl.ck)),
+                        A::P(P::of(s, &dl.cv)),
                         A::I(dl.len as i32),
+                        A::I((i == 1) as i32),
                         A::P(pi(&self.ctx_slot)),
                         A::P(pi(&self.ctx_pos)),
                     ],
@@ -337,7 +360,7 @@ impl DSpark {
             256,
             &[
                 A::P(pi(&self.anchor)),
-                A::P(P::of(s, &m.embed)),
+                A::P(m.embed_p()),
                 A::I(m.embed_q8 as i32),
                 A::P(w(&m.embed_norm)),
                 A::P(w(&self.mask)),
@@ -364,8 +387,8 @@ impl DSpark {
                     A::P(q),
                     A::P(k),
                     A::P(v),
-                    A::P(p(&dl.ck)),
-                    A::P(p(&dl.cv)),
+                    A::P(P::of(s, &dl.ck)),
+                    A::P(P::of(s, &dl.cv)),
                     A::I(dl.len as i32),
                     A::I((i != 1) as i32),
                     A::P(pi(&self.bslot)),
@@ -402,7 +425,11 @@ impl DSpark {
         // the head only for the drafts asked for (each one a sequential step over the folded unembedding)
         for i in 0..want {
             let (hj, zj) = (p(&self.hj), p(&self.zj));
-            m.go("ds_head_j", (nb, 1, 1), 256, &[A::P(st), A::P(pi(&self.prev)), A::P(w(&self.w1)), A::P(hj)])?;
+            let w1 = match &self.w1 {
+                W1::Dev(d) => w(d),
+                W1::Host(h) => P(h.ptr()),
+            };
+            m.go("ds_head_j", (nb, 1, 1), 256, &[A::P(st), A::P(pi(&self.prev)), A::P(w1), A::P(hj)])?;
             m.mm_rm(hj, &self.wsp, zj, nb, 3 * R, 2 * R, false)?;
             m.go(
                 "ds_head_update",

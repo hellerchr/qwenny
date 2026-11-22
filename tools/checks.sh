@@ -286,7 +286,8 @@ area() {
             # the DSpark drafter's drafts (1 to 7 a step) give the tokens of one token per step
             speccheck --model=$INK
             # a slot saved and loaded into another continues identically (the sliding rings past their wrap at 1,536)
-            run cachecheck $BIN cachecheck --model=$INK ;;
+            run cachecheck $BIN cachecheck --model=$INK
+            run "cachecheck GGUF" $BIN cachecheck --model=$INKG ;;
         mlx)
             # the MLX backend (built with --features mlx): the reference limits CUDA has, MLX's logits within about 1.6x the
             # distance to CUDA's measured on the 5080 (16-bit 0.016, int8 0.025, int4 0.021), the rollback, and (INFO)

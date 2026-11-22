@@ -178,10 +178,20 @@ __device__ __forceinline__ float emb_at(const uint8_t* emb, int q8, int id, int 
     const uint8_t* b = emb + (size_t)id * (H / 32 * 34) + (c / 32) * 34;
     return __half2float(*(const __half*)b) * (float)(int8_t)b[2 + c % 32];
 }
-extern "C" __global__ void __launch_bounds__(256) embed(const int* ids, const uint8_t* emb, int q8, const uint16_t* w,
-                                                        float* y) {
+// Row `id` of the embedding into shared memory (16-byte loads: the table may be host memory mapped for the device)
+__device__ __forceinline__ void emb_load(const uint8_t* emb, int q8, int id, uint8_t* row) {
+    size_t rb = q8 ? H / 32 * 34 : 2 * H;
+    const uint4* src = (const uint4*)(emb + (size_t)id * rb);
+    for (int i = threadIdx.x; i < (int)(rb / 16); i += blockDim.x) ((uint4*)row)[i] = src[i];
+    __syncthreads();
+}
+extern "C" __global__ void __launch_bounds__(256) embed(const int* ids, const uint8_t* emb_tab, int q8,
+                                                        const uint16_t* w, float* y) {
     __shared__ float sh[32];
-    int t = blockIdx.x, id = ids[t];
+    __shared__ __align__(16) uint8_t emb[2 * H];
+    int t = blockIdx.x;
+    emb_load(emb_tab, q8, ids[t], emb);
+    const int id = 0;
     float ss = 0.f;
     for (int i = threadIdx.x; i < H; i += 256) {
         float e = emb_at(emb, q8, id, i);
@@ -297,21 +307,14 @@ extern "C" __global__ void conv_keep(const float* x, float* state, int C, const 
 
 // ---------------------------------------------------------------------------------------------------------------
 // KV cache: per visit of an attention layer keys and values as rows [slots][len][row]. Full layers (len = the
-// context): KROW bytes, a position's KVD int8 values and, behind them, an f32 scale per 16 of them (value = int8 *
-// scale, scale = max |value| of the 16 / 127: a head's few large dims do not cost the others their bits). Sliding layers (a ring of len positions, pos % len): KROW16 bytes, KVD f16
-// values (the 40 sliding visits' rings are small, and 8-bit noise in every visit adds up).
-#define KROW (KVD + 4 * (KVD / 16))
+// context): KROW bytes, a position's KVD int8 values and, behind them, an f32 scale per head (value = int8 * scale,
+// scale = max |value| of the head / 127). Sliding layers (a ring of len positions, pos % len): KROW16 bytes, KVD f16
+// values. (A scale per 16 values instead of per head measured the same KL from the reference: tools/kl_floor.py's
+// noise; per head holds 344K positions in 24 GB.)
+#define KROW (KVD + 4 * NKV)
 #define KROW16 (2 * KVD)
-// the scale of dims d .. d + 15 (d a multiple of 16) of head kv
-__device__ __forceinline__ float kv_scale(const int8_t* row, int kv, int d) {
-    return *(const float*)(row + KVD + 4 * ((kv * HD + d) >> 4));
-}
-// the largest of v over the lane's 16 (lanes 0 .. 15 or 16 .. 31)
-__device__ __forceinline__ float max16(float v) {
-#pragma unroll
-    for (int o = 8; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffff, v, o));
-    return v;
-}
+// the scale of head kv (d: the dims, all of the head's)
+__device__ __forceinline__ float kv_scale(const int8_t* row, int kv, int d) { return *(const float*)(row + KVD + 4 * kv); }
 __device__ __forceinline__ int8_t kv_q8(float x, float mx) {
     return (int8_t)__float2int_rn(mx > 0.f ? x * (127.f / mx) : 0.f);
 }
@@ -335,16 +338,26 @@ extern "C" __global__ void __launch_bounds__(256) kv_put(const float* k, const f
     int i = blockIdx.x, half = threadIdx.x >> 7, d = threadIdx.x & 127;
     const float* src = (half ? v : k) + (size_t)i * KVD;
     int8_t* row = (half ? cv : ck) + ((size_t)tok_slot[i] * len + tok_pos[i] % len) * (f16 ? KROW16 : KROW);
-    if (f16) {
+    if (f16) {  // (uniform over the block: no thread leaves before the barrier below)
 #pragma unroll
         for (int g = 0; g < NKV; g++) ((__half*)row)[g * HD + d] = __float2half_rn(src[g * HD + d]);
         return;
     }
+    __shared__ float red[2][NKV][4];
+    int warp = d >> 5, lane = d & 31;
+    float x[NKV];
 #pragma unroll
     for (int g = 0; g < NKV; g++) {
-        float x = src[g * HD + d], mx = max16(fabsf(x));
-        row[g * HD + d] = kv_q8(x, mx);
-        if ((d & 15) == 0) *(float*)(row + KVD + 4 * ((g * HD + d) >> 4)) = mx / 127.f;
+        x[g] = src[g * HD + d];
+        float m = warp_max(fabsf(x[g]));
+        if (lane == 0) red[half][g][warp] = m;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int g = 0; g < NKV; g++) {
+        float mx = fmaxf(fmaxf(red[half][g][0], red[half][g][1]), fmaxf(red[half][g][2], red[half][g][3]));
+        row[g * HD + d] = kv_q8(x[g], mx);
+        if (d == 0) *(float*)(row + KVD + 4 * g) = mx / 127.f;
     }
 }
 
@@ -1011,22 +1024,40 @@ __device__ __forceinline__ void head_rms_rope(float* x, const uint16_t* w, int p
 
 // The context keys and values of n committed positions into draft layer L's cache [slots][len][KVD] (ring of len):
 // k = rope(k_norm_ctx(k)), v as projected. grid (n), 256 threads (8 warps = the 8 kv heads).
-extern "C" __global__ void __launch_bounds__(256) ds_ctx_kv(float* k, const float* v, const uint16_t* knorm, float* ck,
-                                                            float* cv, int len, const int* slot, const int* pos) {
+// q8: the full layer's cache, int8 rows of KROW bytes as the target's full visits (a scale per head), else f32 rows
+extern "C" __global__ void __launch_bounds__(256) ds_ctx_kv(float* k, const float* v, const uint16_t* knorm,
+                                                            int8_t* ck, int8_t* cv, int len, int q8, const int* slot,
+                                                            const int* pos) {
     int t = blockIdx.x, hh = threadIdx.x / 32, lane = threadIdx.x % 32;
     float* kr = k + (size_t)t * KVD + hh * HD;
     head_rms_rope(kr, knorm, pos[t], true, lane);
-    size_t o = ((size_t)slot[t] * len + pos[t] % len) * KVD + hh * HD;
+    __syncwarp();
+    const float* vr = v + (size_t)t * KVD + hh * HD;
+    size_t row = (size_t)slot[t] * len + pos[t] % len;
+    if (q8) {
+        float km = 0.f, vm = 0.f;
+        for (int j = 0; j < 4; j++) km = fmaxf(km, fabsf(kr[lane + 32 * j])), vm = fmaxf(vm, fabsf(vr[lane + 32 * j]));
+        km = warp_max(km), vm = warp_max(vm);
+        int8_t *ko = ck + row * KROW, *vo = cv + row * KROW;
+        for (int j = 0; j < 4; j++) {
+            int d = lane + 32 * j;
+            ko[hh * HD + d] = kv_q8(kr[d], km);
+            vo[hh * HD + d] = kv_q8(vr[d], vm);
+        }
+        if (lane == 0) *(float*)(ko + KVD + 4 * hh) = km / 127.f, *(float*)(vo + KVD + 4 * hh) = vm / 127.f;
+        return;
+    }
+    float *ko = (float*)ck + row * KVD + hh * HD, *vo = (float*)cv + row * KVD + hh * HD;
     for (int j = 0; j < 4; j++) {
         int d = lane + 32 * j;
-        ck[o + d] = kr[d];
-        cv[o + d] = v[(size_t)t * KVD + hh * HD + d];
+        ko[d] = kr[d];
+        vo[d] = vr[d];
     }
 }
 
 // The block's inputs, DS_BLOCK rows per drafted sequence b: row 0 the anchor's normed embedding (the target's),
 // rows 1.. the mask embedding. grid (B * DS_BLOCK), 256 threads.
-extern "C" __global__ void __launch_bounds__(256) ds_block_in(const int* anchor, const uint8_t* emb, int q8,
+extern "C" __global__ void __launch_bounds__(256) ds_block_in(const int* anchor, const uint8_t* emb_tab, int q8,
                                                               const uint16_t* emb_norm, const uint16_t* mask, float* x) {
     __shared__ float sh[32];
     int r = blockIdx.x, b = r / DS_BLOCK, i = r % DS_BLOCK;
@@ -1035,7 +1066,9 @@ extern "C" __global__ void __launch_bounds__(256) ds_block_in(const int* anchor,
         for (int c = threadIdx.x; c < H; c += 256) y[c] = bf(mask[c]);
         return;
     }
-    int id = anchor[b];
+    __shared__ __align__(16) uint8_t emb[2 * H];
+    emb_load(emb_tab, q8, anchor[b], emb);
+    const int id = 0;
     float ss = 0.f;
     for (int c = threadIdx.x; c < H; c += 256) {
         float e = emb_at(emb, q8, id, c);
@@ -1059,7 +1092,7 @@ extern "C" __global__ void __launch_bounds__(256) ds_block_qk(float* q, float* k
 // [lo, P_b - 1] (lo = 0, or P_b - WIN in the sliding layers 0 and 2) and the block's 8 keys, no mask inside the block.
 // grid (B * DS_BLOCK, NH), 128 threads.
 extern "C" __global__ void __launch_bounds__(128) ds_attn(const float* q, const float* k, const float* v,
-                                                          const float* ck, const float* cv, int len, int sliding,
+                                                          const int8_t* ck, const int8_t* cv, int len, int sliding,
                                                           const int* slot, const int* p0, float* out) {
     __shared__ float wm[4], wl[4], wacc[4][HD];
     int r = blockIdx.x, h = blockIdx.y, b = r / DS_BLOCK, warp = threadIdx.x / 32, lane = threadIdx.x % 32, kv = h / GROUP;
@@ -1072,8 +1105,13 @@ extern "C" __global__ void __launch_bounds__(128) ds_attn(const float* q, const 
     for (int kp = lo + warp; kp < P + DS_BLOCK; kp += 4) {
         float4 kk, vv;
         if (kp < P) {
-            size_t o = ((size_t)sl * len + kp % len) * KVD + kv * HD + lane * 4;
-            kk = *(const float4*)(ck + o), vv = *(const float4*)(cv + o);
+            size_t row = (size_t)sl * len + kp % len;
+            if (sliding) {
+                size_t o = row * KVD + kv * HD + lane * 4;
+                kk = *(const float4*)((const float*)ck + o), vv = *(const float4*)((const float*)cv + o);
+            } else {
+                kk = kv_at(ck + row * KROW, kv, lane * 4, 0), vv = kv_at(cv + row * KROW, kv, lane * 4, 0);
+            }
         } else {
             size_t o = ((size_t)(b * DS_BLOCK + kp - P) * NKV + kv) * HD + lane * 4;
             kk = *(const float4*)(k + o), vv = *(const float4*)(v + o);
@@ -2741,12 +2779,17 @@ extern "C" __global__ void __launch_bounds__(128) dec_qkv_h(float* q, const uint
     // into the cache: a sliding layer's f16, or a full one's int8 with the head's scales (kv_put's)
     float kq = kc * km, vq = vc * vm;
     if (full) {
-        float kmx = max16(fabsf(kq)), vmx = max16(fabsf(vq));
+        // the head's largest |value| (the block is the head)
+        __shared__ float mxr[2][4];
+        float a = warp_max(fabsf(kq)), b = warp_max(fabsf(vq));
+        if (lane == 0) mxr[0][warp] = a, mxr[1][warp] = b;
+        __syncthreads();
+        float kmx = fmaxf(fmaxf(mxr[0][0], mxr[0][1]), fmaxf(mxr[0][2], mxr[0][3]));
+        float vmx = fmaxf(fmaxf(mxr[1][0], mxr[1][1]), fmaxf(mxr[1][2], mxr[1][3]));
         size_t o = ((size_t)slot * len + p % len) * KROW;
         ck[o + c] = kv_q8(kq, kmx);
         cv[o + c] = kv_q8(vq, vmx);
-        if ((threadIdx.x & 15) == 0)
-            *(float*)(ck + o + KVD + 4 * (c >> 4)) = kmx / 127.f, *(float*)(cv + o + KVD + 4 * (c >> 4)) = vmx / 127.f;
+        if (threadIdx.x == 0) *(float*)(ck + o + KVD + 4 * kv) = kmx / 127.f, *(float*)(cv + o + KVD + 4 * kv) = vmx / 127.f;
     } else {
         size_t o16 = ((size_t)slot * len + p % len) * KROW16;
         ((__half*)(ck + o16))[c] = __float2half_rn(kq);

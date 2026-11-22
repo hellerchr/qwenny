@@ -62,6 +62,8 @@ pub struct Tensor {
 
 pub struct Gguf {
     mmap: Mmap,
+    /// the metadata (arrays as their type and length)
+    #[allow(dead_code)]
     pub meta: HashMap<String, Value>,
     pub tensors: HashMap<String, Tensor>,
 }
@@ -182,23 +184,10 @@ impl Gguf {
     pub fn has(&self, name: &str) -> bool {
         self.tensors.contains_key(name)
     }
-
-    pub fn int(&self, key: &str) -> Option<i64> {
-        match self.meta.get(key) {
-            Some(Value::Int(v)) => Some(*v),
-            _ => None,
-        }
-    }
-
-    pub fn str(&self, key: &str) -> Option<&str> {
-        match self.meta.get(key) {
-            Some(Value::Str(v)) => Some(v),
-            _ => None,
-        }
-    }
 }
 
 /// E2M1 code to value (as the kernels' fp4x2)
+#[cfg(test)]
 fn e2m1(c: u8) -> f32 {
     const V: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
     if c & 8 != 0 { -V[(c & 7) as usize] } else { V[(c & 7) as usize] }
@@ -222,6 +211,7 @@ pub fn nvfp4_row(src: &[u8], cols: usize, codes: &mut [u8], scales: &mut [u8]) {
 }
 
 /// The values of a row of Q8_0 blocks as f32 (tests and references)
+#[cfg(test)]
 pub fn q8_0_values(src: &[u8]) -> Vec<f32> {
     let mut out = Vec::with_capacity(src.len() / 34 * 32);
     for blk in src.chunks_exact(34) {
@@ -232,6 +222,7 @@ pub fn q8_0_values(src: &[u8]) -> Vec<f32> {
 }
 
 /// The values of a row of GGUF NVFP4 blocks, without the tensor's scale (tests and references)
+#[cfg(test)]
 pub fn nvfp4_values(src: &[u8], e4m3: impl Fn(u8) -> f32) -> Vec<f32> {
     let mut out = Vec::with_capacity(src.len() / 36 * 64);
     for blk in src.chunks_exact(36) {
