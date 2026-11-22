@@ -127,38 +127,157 @@ struct EditArg {
 }
 unsafe impl cudarc::driver::DeviceRepr for EditArg {}
 
-/// The safetensors file's tensors, as stored
+/// How a vendor tensor comes out of the GGUF one it maps to
+#[derive(Clone, Copy, PartialEq)]
+enum Xf {
+    /// the same values in the same order
+    Same,
+    /// the full layers' static conv taps: vendor [4][C] (lag l) = GGUF [C][4] at tap 3 - l
+    LagFlip,
+    /// vendor [16][1024] = GGUF [1024][16] transposed (the relative logits' projection)
+    Transpose,
+}
+
+/// The GGUF name (Unsloth's Inkling 2 Mini) of a vendor checkpoint tensor `model.llm.*`, and how its values map
+fn gguf_name(name: &str) -> Option<(String, Xf)> {
+    let n = name.strip_prefix("model.llm.")?;
+    let top = |g: &str| Some((g.to_string(), Xf::Same));
+    match n {
+        "embed.weight" => return top("token_embd.weight"),
+        "unembed.weight" => return top("output.weight"),
+        "embed_norm.weight" => return top("token_embd_norm.weight"),
+        "norm.weight" => return top("output_norm.weight"),
+        "attn_res.output_query" => return top("output_res_query.weight"),
+        "middle_cycle_cross_pass_queries" => return top("loop_res_query.weight"),
+        "middle_cycle_cross_pass_kv_queries" => return top("loop_kv_res_query.weight"),
+        _ => {}
+    }
+    // attn_res.attn_queries.{i - 1} belongs to layer i
+    if let Some(i) = n.strip_prefix("attn_res.attn_queries.") {
+        return Some((format!("blk.{}.attn_res_query.weight", i.parse::<usize>().ok()? + 1), Xf::Same));
+    }
+    if let Some(i) = n.strip_prefix("attn_res.mlp_queries.") {
+        return Some((format!("blk.{i}.ffn_res_query.weight"), Xf::Same));
+    }
+    let rest = n.strip_prefix("layers.")?;
+    let (i, t) = rest.split_once('.')?;
+    let (g, xf) = match t {
+        "q_input_norm.weight" => ("attn_q_inp_norm.weight".into(), Xf::Same),
+        "k_input_norm.weight" => ("attn_k_inp_norm.weight".into(), Xf::Same),
+        "v_input_norm.weight" => ("attn_v_inp_norm.weight".into(), Xf::Same),
+        "attn_norm.weight" => ("attn_norm.weight".into(), Xf::Same),
+        "mlp_norm.weight" => ("ffn_norm.weight".into(), Xf::Same),
+        "attn.wq_du.weight" => ("attn_q.weight".into(), Xf::Same),
+        "attn.wk_dv.weight" => ("attn_k.weight".into(), Xf::Same),
+        "attn.wv_dv.weight" => ("attn_v.weight".into(), Xf::Same),
+        "attn.wr_du.weight" => ("attn_rel.weight".into(), Xf::Same),
+        "attn.wo_ud.weight" => ("attn_output.weight".into(), Xf::Same),
+        "attn.gate_attn.weight" => ("attn_gate.weight".into(), Xf::Same),
+        "attn.attn_sink_proj.weight" => ("attn_sink_proj.weight".into(), Xf::Same),
+        "attn.q_l2_clip.scale" => ("attn_q_clip.weight".into(), Xf::Same),
+        "attn.rel_l2_clip.scale" => ("attn_rel_clip.weight".into(), Xf::Same),
+        "attn.rel_logits_proj.proj" => ("attn_rel_bias.weight".into(), Xf::Transpose),
+        "attn.k_sconv.static_w" => ("attn_k_conv.weight".into(), Xf::LagFlip),
+        "attn.v_sconv.static_w" => ("attn_v_conv.weight".into(), Xf::LagFlip),
+        "attn.k_sconv.weight" => ("attn_k_conv.weight".into(), Xf::Same),
+        "attn.v_sconv.weight" => ("attn_v_conv.weight".into(), Xf::Same),
+        "attn.k_sconv.weight_proj" => ("attn_k_conv_proj.weight".into(), Xf::Same),
+        "attn.v_sconv.weight_proj" => ("attn_v_conv_proj.weight".into(), Xf::Same),
+        "attn_sconv.weight" => ("attn_post_conv.weight".into(), Xf::Same),
+        "mlp_sconv.weight" => ("ffn_post_conv.weight".into(), Xf::Same),
+        "mlp.gate.weight" => ("ffn_gate_inp.weight".into(), Xf::Same),
+        "mlp.gate.bias" => ("exp_probs_b.bias".into(), Xf::Same),
+        _ => {
+            // controllers.{attn, k, v, mlp}.{down, forget, gain}_weight
+            let c = t.strip_prefix("controllers.")?;
+            let (which, w) = c.split_once('.')?;
+            (format!("loop_{which}_{}.weight", w.strip_suffix("_weight")?), Xf::Same)
+        }
+    };
+    Some((format!("blk.{i}.{g}"), xf))
+}
+
+/// The checkpoint's tensors as stored: the vendor's safetensors file, or a GGUF (Unsloth's, read through the vendor's
+/// names: gguf_name)
 struct Weights {
-    mmap: Mmap,
-    header: usize,
-    meta: safetensors::tensor::Metadata,
+    st: Option<(Mmap, usize, safetensors::tensor::Metadata)>,
+    gg: Option<crate::gguf::Gguf>,
 }
 
 impl Weights {
     fn open(path: &Path) -> Result<Self> {
+        if path.extension().is_some_and(|e| e == "gguf") {
+            return Ok(Weights { st: None, gg: Some(crate::gguf::Gguf::open(path)?) });
+        }
         let file = fs::File::open(path).with_context(|| path.display().to_string())?;
         let mmap = unsafe { Mmap::map(&file)? };
         let (header, meta) = SafeTensors::read_metadata(&mmap).with_context(|| path.display().to_string())?;
-        Ok(Weights { mmap, header, meta })
+        Ok(Weights { st: Some((mmap, header, meta)), gg: None })
     }
 
+    /// A safetensors tensor's dtype, shape and bytes
     fn get(&self, name: &str) -> Result<(Dtype, &[usize], &[u8])> {
-        let info = self.meta.info(name).with_context(|| format!("no tensor {name}"))?;
+        let (mmap, header, meta) = self.st.as_ref().context("not a safetensors checkpoint")?;
+        let info = meta.info(name).with_context(|| format!("no tensor {name}"))?;
         let (a, b) = info.data_offsets;
-        Ok((info.dtype, &info.shape, &self.mmap[8 + self.header + a..8 + self.header + b]))
+        Ok((info.dtype, &info.shape, &mmap[8 + header + a..8 + header + b]))
     }
 
     fn has(&self, name: &str) -> bool {
-        self.meta.info(name).is_some()
+        match (&self.st, &self.gg) {
+            (Some((_, _, meta)), _) => meta.info(name).is_some(),
+            (_, Some(g)) => gguf_name(name).is_some_and(|(n, _)| g.has(&n)),
+            _ => false,
+        }
     }
 
-    /// A bf16 tensor's bits on the device (`rows`: its first rows only), checking the shape
+    /// A GGUF tensor of a vendor name: (type, dims fastest first, bytes, transform)
+    fn gg(&self, name: &str) -> Result<(crate::gguf::Ty, &[usize], &[u8], Xf)> {
+        let g = self.gg.as_ref().context("not a GGUF")?;
+        let (n, xf) = gguf_name(name).with_context(|| format!("{name}: no GGUF counterpart"))?;
+        let (t, d, b) = g.get(&n)?;
+        Ok((t, d, b, xf))
+    }
+
+    /// A bf16 tensor's bits (a GGUF's f32 ones must be bf16 values: the vendor's), checking the size
+    fn bf16_host(&self, name: &str, shape: &[usize]) -> Result<Vec<u16>> {
+        let len: usize = shape.iter().product();
+        if self.gg.is_none() {
+            let (dt, sh, data) = self.get(name)?;
+            ensure!(dt == Dtype::BF16, "{name}: {dt:?}, expected bf16");
+            ensure!(sh == shape, "{name}: shape {sh:?}, expected {shape:?}");
+            return Ok(data.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect());
+        }
+        use crate::gguf::Ty;
+        let (t, _, data, xf) = self.gg(name)?;
+        let v: Vec<u16> = match t {
+            Ty::BF16 => data.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect(),
+            Ty::F32 => {
+                let f: Vec<f32> = data.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
+                ensure!(f.iter().all(|x| x.to_bits() & 0xffff == 0), "{name}: f32 values that bf16 does not hold");
+                f.iter().map(|x| (x.to_bits() >> 16) as u16).collect()
+            }
+            _ => bail!("{name}: GGUF type {t:?}, expected bf16 or f32"),
+        };
+        ensure!(v.len() == len, "{name}: {} values, expected {shape:?}", v.len());
+        Ok(match xf {
+            Xf::Same => v,
+            // vendor [4][C] at (l, c) = GGUF [C][4] at (c, 3 - l)
+            Xf::LagFlip => {
+                let c = len / CONVK;
+                (0..len).map(|i| v[(i % c) * CONVK + CONVK - 1 - i / c]).collect()
+            }
+            // vendor [a][b] = GGUF [b][a]
+            Xf::Transpose => {
+                let (a, b) = (shape[0], shape[1]);
+                (0..len).map(|i| v[(i % b) * a + i / b]).collect()
+            }
+        })
+    }
+
+    /// A bf16 tensor's bits on the device, checking the shape
     fn bf16(&self, s: &Arc<CudaStream>, name: &str, shape: &[usize]) -> Result<CudaSlice<u16>> {
-        let (dt, sh, data) = self.get(name)?;
-        ensure!(dt == Dtype::BF16, "{name}: {dt:?}, expected bf16");
-        ensure!(sh == shape, "{name}: shape {sh:?}, expected {shape:?}");
-        let v: Vec<u16> = data.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
-        Ok(s.clone_htod(&v)?)
+        Ok(s.clone_htod(&self.bf16_host(name, shape)?)?)
     }
 
     /// The first `rows` rows of a bf16 matrix of `cols` columns
@@ -169,13 +288,33 @@ impl Weights {
         Ok(s.clone_htod(&v)?)
     }
 
+    /// A dense matrix for the products: a GGUF's Q8_0 one as it is (Tc::q8), else its bf16 values packed
+    fn tc(&self, s: &Arc<CudaStream>, pack: &CudaFunction, name: &str, rows: usize, cols: usize) -> Result<Tc> {
+        if self.gg.is_some() {
+            let (t, d, data, _) = self.gg(name)?;
+            if t == crate::gguf::Ty::Q8_0 {
+                ensure!(d.len() == 2 && d[0] == cols && d[1] >= rows, "{name}: dims {d:?}, expected {rows} x {cols}");
+                return Tc::q8(s, data, rows, cols);
+            }
+        }
+        Tc::pack(s, pack, &self.bf16(s, name, &[rows, cols])?, rows, cols)
+    }
+
     fn f32(&self, s: &Arc<CudaStream>, name: &str, len: usize) -> Result<CudaSlice<f32>> {
         Ok(s.clone_htod(&self.f32_host(name, len)?)?)
     }
 
     fn f32_host(&self, name: &str, len: usize) -> Result<Vec<f32>> {
-        let (dt, _, data) = self.get(name)?;
-        ensure!(dt == Dtype::F32 && data.len() == 4 * len, "{name}: {dt:?}, {} bytes, expected {len} f32", data.len());
+        let data = if self.gg.is_some() {
+            let (t, _, data, xf) = self.gg(name)?;
+            ensure!(t == crate::gguf::Ty::F32 && xf == Xf::Same, "{name}: GGUF {t:?}, expected f32");
+            data
+        } else {
+            let (dt, _, data) = self.get(name)?;
+            ensure!(dt == Dtype::F32, "{name}: {dt:?}, expected f32");
+            data
+        };
+        ensure!(data.len() == 4 * len, "{name}: {} bytes, expected {len} f32", data.len());
         Ok(data.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect())
     }
 
@@ -193,6 +332,8 @@ pub struct Tc {
     p: CudaSlice<u8>,
     rows: usize,
     cols: usize,
+    /// a Q8_0 matrix (GGUF) in Q8B blocks (kernels/inkling.cu tc_gemv_q8), else bf16 tiles
+    q8: bool,
 }
 
 impl Tc {
@@ -205,7 +346,43 @@ impl Tc {
         let mut l = s.launch_builder(f);
         l.arg(&src.0).arg(&dst.0).arg(&r).arg(&c);
         unsafe { l.launch(cfg((tiles, 1, 1), 32)) }?;
-        Ok(Tc { p, rows, cols })
+        Ok(Tc { p, rows, cols, q8: false })
+    }
+}
+
+/// Bytes of a Q8_0 block of the products: 16 rows x 32 columns of int8, then the rows' f16 scales
+const Q8B: usize = 544;
+
+impl Tc {
+    /// A GGUF Q8_0 matrix (`rows` rows of `cols / 32` blocks of 34 bytes: an f16 scale, 32 int8) in Q8B blocks: per
+    /// 16 rows and 32 columns the 32 lanes' A fragments of the two 16 x 16 tiles (as tc_pack orders bf16 ones), then
+    /// the 16 rows' scales; rows past `rows` zero. The same values, reordered.
+    fn q8(s: &Arc<CudaStream>, data: &[u8], rows: usize, cols: usize) -> Result<Self> {
+        ensure!(cols.is_multiple_of(32) && data.len() >= rows * cols / 32 * 34, "a Q8_0 matrix of {rows} x {cols}");
+        let (nkb, rb) = (cols / 32, cols / 32 * 34);
+        let mut out = vec![0u8; rows.div_ceil(16) * nkb * Q8B];
+        for rt in 0..rows.div_ceil(16) {
+            for kb in 0..nkb {
+                let o = &mut out[(rt * nkb + kb) * Q8B..(rt * nkb + kb + 1) * Q8B];
+                for r in 0..16 {
+                    let row = rt * 16 + r;
+                    if row >= rows {
+                        continue;
+                    }
+                    let blk = &data[row * rb + kb * 34..row * rb + kb * 34 + 34];
+                    o[512 + 2 * r..514 + 2 * r].copy_from_slice(&blk[..2]);
+                    let q = &blk[2..];
+                    // lane (g, qq) = (r % 8, c / 2 % 4); byte 8 t + 2 (r >= 8) + 4 (c % 16 >= 8) + c % 2
+                    for (c, &v) in q.iter().enumerate() {
+                        let (t, cc) = (c / 16, c % 16);
+                        let lane = (r % 8) * 4 + (cc % 8) / 2;
+                        let byte = 8 * t + 2 * usize::from(r >= 8) + 4 * usize::from(cc >= 8) + cc % 2;
+                        o[lane * 16 + byte] = v;
+                    }
+                }
+            }
+        }
+        Ok(Tc { p: s.clone_htod(&out)?, rows, cols, q8: true })
     }
 }
 
@@ -218,13 +395,17 @@ struct Packed {
 }
 
 struct Experts {
-    fp4: bool,
+    /// the kernels' suffix: "fp4" (NVFP4), "fp8" (MXFP8) or "q8" (a GGUF's Q8_0: int8, an f16 scale per 32)
+    fmt: &'static str,
     w13: Packed,
     w2: Packed,
 }
 
 impl Experts {
     fn load(s: &Arc<CudaStream>, w: &Weights, p: &str) -> Result<Self> {
+        if let Some(g) = &w.gg {
+            return Self::load_gguf(s, g, p);
+        }
         let fp4 = w.has(&format!("{p}.w13_weight_amax"));
         let proj = |name: &str, rows: usize, cols: usize| -> Result<Packed> {
             let base = format!("{p}.{name}_weight");
@@ -249,7 +430,66 @@ impl Experts {
             };
             Ok(Packed { w: w_, s: s_, f: s.clone_htod(&f)? })
         };
-        Ok(Experts { fp4, w13: proj("w13", 2 * FF, H)?, w2: proj("w2", H, FF)? })
+        Ok(Experts { fmt: if fp4 { "fp4" } else { "fp8" }, w13: proj("w13", 2 * FF, H)?, w2: proj("w2", H, FF)? })
+    }
+
+    /// A GGUF's experts of layer `p` (model.llm.layers.L.mlp.experts): blk.L.ffn_gate_up_exps (gate rows, then up rows)
+    /// and ffn_down_exps, NVFP4 with a factor per expert (.scale) or Q8_0, into the vendor's layouts: rows interleaved
+    /// (2i gate i, 2i + 1 up i), NVFP4's codes and scales apart (gguf::nvfp4_row), Q8_0's int8 values and f16 scales
+    /// apart. The same values.
+    fn load_gguf(s: &Arc<CudaStream>, g: &crate::gguf::Gguf, p: &str) -> Result<Self> {
+        use crate::gguf::Ty;
+        let l: usize = p.split('.').nth(3).context("layer")?.parse()?;
+        let proj = |name: &str, rows: usize, cols: usize, interleave: bool| -> Result<(Ty, Packed)> {
+            let (t, d, data) = g.get(&format!("blk.{l}.{name}.weight"))?;
+            ensure!(d == [cols, rows, NE], "blk.{l}.{name}: dims {d:?}");
+            let (per, bytes) = t.block();
+            let rb = cols / per * bytes;
+            // vendor row r of an expert = GGUF row src(r)
+            let src = |r: usize| if interleave { if r % 2 == 0 { r / 2 } else { FF + r / 2 } } else { r };
+            match t {
+                Ty::NVFP4 => {
+                    let (mut w_, mut s_) = (vec![0u8; NE * rows * cols / 2], vec![0u8; NE * rows * cols / 16]);
+                    for e in 0..NE {
+                        for r in 0..rows {
+                            let o = e * rows + r;
+                            let at = (e * rows + src(r)) * rb;
+                            crate::gguf::nvfp4_row(
+                                &data[at..at + rb],
+                                cols,
+                                &mut w_[o * cols / 2..(o + 1) * cols / 2],
+                                &mut s_[o * cols / 16..(o + 1) * cols / 16],
+                            );
+                        }
+                    }
+                    let f = g.get(&format!("blk.{l}.{name}.scale"))?;
+                    ensure!(f.0 == Ty::F32 && f.2.len() == 4 * NE, "blk.{l}.{name}.scale: {:?}", f.0);
+                    let f: Vec<f32> = f.2.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
+                    Ok((t, Packed { w: s.clone_htod(&w_)?, s: s.clone_htod(&s_)?, f: s.clone_htod(&f)? }))
+                }
+                Ty::Q8_0 => {
+                    let (mut w_, mut s_) = (vec![0u8; NE * rows * cols], vec![0u8; NE * rows * cols / 32 * 2]);
+                    for e in 0..NE {
+                        for r in 0..rows {
+                            let o = e * rows + r;
+                            let at = (e * rows + src(r)) * rb;
+                            for (b, blk) in data[at..at + rb].chunks_exact(34).enumerate() {
+                                let sb = (o * cols / 32 + b) * 2;
+                                s_[sb..sb + 2].copy_from_slice(&blk[..2]);
+                                w_[o * cols + b * 32..o * cols + b * 32 + 32].copy_from_slice(&blk[2..]);
+                            }
+                        }
+                    }
+                    let f = vec![1f32; NE];
+                    Ok((t, Packed { w: s.clone_htod(&w_)?, s: s.clone_htod(&s_)?, f: s.clone_htod(&f)? }))
+                }
+                _ => bail!("blk.{l}.{name}: experts as {t:?}"),
+            }
+        };
+        let (t13, w13) = proj("ffn_gate_up_exps", 2 * FF, H, true)?;
+        let (t2, w2) = proj("ffn_down_exps", H, FF, false)?;
+        ensure!(t13 == t2, "layer {l}: experts in {t13:?} and {t2:?}");
+        Ok(Experts { fmt: if t13 == Ty::NVFP4 { "fp4" } else { "q8" }, w13, w2 })
     }
 }
 
@@ -304,8 +544,7 @@ impl Layer {
         let full = (i + 1).is_multiple_of(BLOCK);
         let b = |n: &str, shape: &[usize]| w.bf16(s, &format!("{p}.{n}"), shape);
         // a matrix for the products: packed on the device
-        let t =
-            |n: &str, rows: usize, cols: usize| -> Result<Tc> { Tc::pack(s, pack, &b(n, &[rows, cols])?, rows, cols) };
+        let t = |n: &str, rows: usize, cols: usize| -> Result<Tc> { w.tc(s, pack, &format!("{p}.{n}"), rows, cols) };
         // attn_res.attn_queries.{i - 1} belongs to layer i
         let attn_q = if i == 0 {
             None
@@ -420,8 +659,9 @@ struct DecSegs {
     gates: Option<[SegList; 4]>,
 }
 
-/// One product of a SegList: weight, input, output (device pointers), rows, columns, input and output row strides
-struct SegDef(P, P, P, usize, usize, usize, usize);
+/// One product of a SegList: (weight, its format flag: 2 for Q8_0), input, output (device pointers), rows, columns,
+/// input and output row strides
+struct SegDef((P, usize), P, P, usize, usize, usize, usize);
 
 /// kernels/inkling.cu's `Segs`: MAXSEG entries of three pointers and six ints, then the count (584 bytes); a
 /// product's blocks are its 16-row tiles (the tensor-core products, tc_seg)
@@ -432,11 +672,11 @@ fn seg_list(s: &Arc<CudaStream>, defs: &[SegDef]) -> Result<SegList> {
     let mut block0 = 0usize;
     for (i, d) in defs.iter().enumerate() {
         let o = i * 48;
-        for (j, p) in [d.0, d.1, d.2].iter().enumerate() {
+        for (j, p) in [d.0.0, d.1, d.2].iter().enumerate() {
             bytes[o + 8 * j..o + 8 * j + 8].copy_from_slice(&p.0.to_le_bytes());
         }
         ensure!(d.4.is_multiple_of(16), "a product of {} columns", d.4);
-        for (j, v) in [d.3, d.4, d.5, d.6, block0, 0].iter().enumerate() {
+        for (j, v) in [d.3, d.4, d.5, d.6, block0, d.0.1].iter().enumerate() {
             bytes[o + 24 + 4 * j..o + 28 + 4 * j].copy_from_slice(&(*v as i32).to_le_bytes());
         }
         block0 += d.3.div_ceil(16);
@@ -534,7 +774,9 @@ pub struct Model {
     _m: Arc<CudaModule>,
     k: HashMap<&'static str, CudaFunction>,
     st: Step,
-    embed: CudaSlice<u16>,
+    /// the embedding's rows as bytes: bf16, or (embed_q8) a GGUF's Q8_0 blocks
+    embed: CudaSlice<u8>,
+    embed_q8: bool,
     embed_norm: CudaSlice<u16>,
     final_q: CudaSlice<f32>,
     final_norm: CudaSlice<u16>,
@@ -651,12 +893,16 @@ const KERNELS: &[&str] = &[
     "dec_qkv_h",
     "item_up_fp4",
     "item_up_fp8",
+    "item_up_q8",
     "item_down_fp4",
     "item_down_fp8",
+    "item_down_q8",
     "exp_up_fp4_t1",
     "exp_down_fp4_t1",
     "exp_up_fp8_t1",
+    "exp_up_q8_t1",
     "exp_down_fp8_t1",
+    "exp_down_q8_t1",
     "ds_mix",
     "ds_ctx_kv",
     "ds_block_in",
@@ -686,19 +932,24 @@ const KERNELS: &[&str] = &[
     "route",
     "moe_up_fp4",
     "moe_up_fp8",
+    "moe_up_q8",
     "moe_down_fp4",
     "moe_down_fp8",
+    "moe_down_q8",
     "moe_sum",
     "grp_plan",
     "grp_pack_x",
     "grp_pack_act",
     "grp_up_fp4",
     "grp_up_fp8",
+    "grp_up_q8",
     "grp_down_fp4",
     "grp_down_fp8",
+    "grp_down_q8",
     "grp_sum",
     "tcg_pack",
     "tcg_mm",
+    "tcg_mm_q8",
     "attn_relb",
     "attn_tile",
     "gather_rows",
@@ -765,7 +1016,11 @@ impl Model {
         for &n in KERNELS {
             k.insert(n, m.load_function(n).with_context(|| format!("kernel {n}"))?);
         }
-        let w = Weights::open(&dir.join("model-00001-of-00001.safetensors"))?;
+        // a GGUF in the directory (Unsloth's), else the vendor's checkpoint
+        let gguf = fs::read_dir(dir)?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .find(|p| p.extension().is_some_and(|e| e == "gguf"));
+        let w = Weights::open(&gguf.unwrap_or_else(|| dir.join("model-00001-of-00001.safetensors")))?;
         let layers = (0..LAYERS)
             .map(|i| Layer::load(&s, &w, i, &k["tc_pack"]).with_context(|| format!("layer {i}")))
             .collect::<Result<Vec<_>>>()?;
@@ -778,23 +1033,47 @@ impl Model {
                 msg_q.extend_from_slice(&src[r * H..(r + 1) * H]);
             }
         }
-        let embed = w.bf16(&s, "model.llm.embed.weight", &[201024, H])?;
+        let (embed, embed_q8) = match &w.gg {
+            Some(_) => {
+                let (t, d, data, _) = w.gg("model.llm.embed.weight")?;
+                ensure!(t == crate::gguf::Ty::Q8_0 && d == [H, 201024], "token_embd: {t:?} {d:?}");
+                (s.clone_htod(data)?, true)
+            }
+            None => {
+                let v = w.bf16_host("model.llm.embed.weight", &[201024, H])?;
+                (s.clone_htod(&v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?, false)
+            }
+        };
         let embed_norm = w.bf16(&s, "model.llm.embed_norm.weight", &[H])?;
         let final_q = w.f32(&s, "model.llm.attn_res.output_query", H)?;
         let final_norm = w.bf16(&s, "model.llm.norm.weight", &[H])?;
-        let unembed = Tc::pack(&s, &k["tc_pack"], &w.bf16_rows(&s, "model.llm.unembed.weight", VOCAB, H)?, VOCAB, H)?;
+        let unembed = match &w.gg {
+            Some(_) => w.tc(&s, &k["tc_pack"], "model.llm.unembed.weight", VOCAB, H)?,
+            None => Tc::pack(&s, &k["tc_pack"], &w.bf16_rows(&s, "model.llm.unembed.weight", VOCAB, H)?, VOCAB, H)?,
+        };
         let msg_q = s.clone_htod(&msg_q)?;
         let draft_unembed = match crate::draft_vocab::draft_ids(dir, VOCAB_REAL)? {
             Some(ids) if std::env::var_os("QWENNY_FULL_DRAFT_VOCAB").is_none() => {
                 let ids = &ids[..ids.len() / 16 * 16];
-                let (dt, sh, data) = w.get("model.llm.unembed.weight")?;
-                ensure!(dt == Dtype::BF16 && sh.len() == 2 && sh[1] == H, "the unembedding: {dt:?} {sh:?}");
-                let mut rows = Vec::with_capacity(ids.len() * H);
-                for &t in ids {
-                    let r = &data[t as usize * H * 2..(t as usize + 1) * H * 2];
-                    rows.extend(r.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)));
-                }
-                let tc = Tc::pack(&s, &k["tc_pack"], &s.clone_htod(&rows)?, ids.len(), H)?;
+                let tc = if w.gg.is_some() {
+                    // the draft vocabulary's Q8_0 rows
+                    let (_, _, data, _) = w.gg("model.llm.unembed.weight")?;
+                    let rb = H / 32 * 34;
+                    let rows: Vec<u8> = ids
+                        .iter()
+                        .flat_map(|&t| data[t as usize * rb..(t as usize + 1) * rb].iter().copied())
+                        .collect();
+                    Tc::q8(&s, &rows, ids.len(), H)?
+                } else {
+                    let (dt, sh, data) = w.get("model.llm.unembed.weight")?;
+                    ensure!(dt == Dtype::BF16 && sh.len() == 2 && sh[1] == H, "the unembedding: {dt:?} {sh:?}");
+                    let mut rows = Vec::with_capacity(ids.len() * H);
+                    for &t in ids {
+                        let r = &data[t as usize * H * 2..(t as usize + 1) * H * 2];
+                        rows.extend(r.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)));
+                    }
+                    Tc::pack(&s, &k["tc_pack"], &s.clone_htod(&rows)?, ids.len(), H)?
+                };
                 let ids: Vec<i32> = ids.iter().map(|&t| t as i32).collect();
                 Some((tc, s.clone_htod(&ids)?))
             }
@@ -884,6 +1163,7 @@ impl Model {
             k,
             st,
             embed,
+            embed_q8,
             embed_norm,
             final_q,
             final_norm,
@@ -1012,7 +1292,7 @@ impl Model {
     /// The decode path's product lists of a visit of `l` (`msgs`: a pass after the first over the loop layers)
     fn dec_segs(s: &Arc<CudaStream>, b: &Bufs, l: &Layer, msgs: bool) -> Result<DecSegs> {
         let p = |x: &CudaSlice<f32>| P::of(s, x);
-        let w = |x: &Tc| P::of(s, &x.p);
+        let w = |x: &Tc| (P::of(s, &x.p), if x.q8 { 2 } else { 0 });
         let dx = p(&b.dx);
         let nh = DEC_TOK * H;
         // the inputs of q (and r, sink, gate), k, v: one shared normed input in sliding layers without messages
@@ -1250,7 +1530,7 @@ impl Model {
         let e = &l.ex;
         let (w13, s13, f13) = (self.p(&e.w13.w), self.p(&e.w13.s), self.p(&e.w13.f));
         let (w2, s2, f2) = (self.p(&e.w2.w), self.p(&e.w2.s), self.p(&e.w2.f));
-        let fmt = if e.fp4 { "fp4" } else { "fp8" };
+        let fmt = e.fmt;
         // the step's distinct experts, each read once for all of its tokens (lane-major: kernels/inkling.cu exp_rows)
         let (ue, us, up, nu) = (self.p(&b.uexp), self.p(&b.ustart), self.p(&b.upair), self.p(&b.nu));
         self.go(
@@ -1439,9 +1719,12 @@ impl Model {
             )?;
             let args =
                 [A::P(xp), A::P(pw), A::P(y), A::I(n as i32), A::I(rows as i32), A::I(cols as i32), A::I(add as i32)];
-            return self.go("tcg_mm", (rows.div_ceil(16), n.div_ceil(64), 1), 256, &args);
+            let k = if w.q8 { "tcg_mm_q8" } else { "tcg_mm" };
+            return self.go(k, (rows.div_ceil(16), n.div_ceil(64), 1), 256, &args);
         }
-        let args = [A::P(x), A::P(pw), A::P(y), A::I(n as i32), A::I(rows as i32), A::I(cols as i32), A::I(add as i32)];
+        // add: bit 0 accumulate, bit 1 a Q8_0 matrix
+        let flags = add as i32 | if w.q8 { 2 } else { 0 };
+        let args = [A::P(x), A::P(pw), A::P(y), A::I(n as i32), A::I(rows as i32), A::I(cols as i32), A::I(flags)];
         // tensor cores, 8 tokens a slice (grid y); K split over 4 to 32 warps: enough warps for small matrices (a few
         // hundred at least), 8 for the long rows, never more than the 16-column tiles
         let tiles = rows.div_ceil(16);
@@ -1636,11 +1919,15 @@ impl Model {
         let (w2, s2, f2) = (self.p(&e.w2.w), self.p(&e.w2.s), self.p(&e.w2.f));
         if std::env::var_os("QWENNY_MOE_PAIRS").is_some() {
             // (the products once per pair: the reference of the grouped ones)
-            let up = if e.fp4 { "moe_up_fp4" } else { "moe_up_fp8" };
-            let down = if e.fp4 { "moe_down_fp4" } else { "moe_down_fp8" };
-            self.go(up, (FF / 8, n * TOPK, 1), 256, &[A::P(x), A::P(idx), A::P(w13), A::P(s13), A::P(f13), A::P(act)])?;
+            let (up, down) = (format!("moe_up_{}", e.fmt), format!("moe_down_{}", e.fmt));
             self.go(
-                down,
+                &up,
+                (FF / 8, n * TOPK, 1),
+                256,
+                &[A::P(x), A::P(idx), A::P(w13), A::P(s13), A::P(f13), A::P(act)],
+            )?;
+            self.go(
+                &down,
                 (H / 8, n * TOPK, 1),
                 256,
                 &[A::P(act), A::P(idx), A::P(wt), A::P(w2), A::P(s2), A::P(f2), A::P(y)],
@@ -1653,7 +1940,7 @@ impl Model {
             (self.p(&b.giexp), self.p(&b.git0), self.p(&b.gitn), self.p(&b.gni), self.p(&b.gntt));
         let (xp, gy) = (self.p(&b.gxp), self.p(&b.gy));
         let (tiles, items) = (grp_tiles(n), grp_items(n));
-        let fmt = if e.fp4 { "fp4" } else { "fp8" };
+        let fmt = e.fmt;
         let plan =
             [A::P(idx), A::I(n as i32), A::P(slot), A::P(pair), A::P(iexp), A::P(it0), A::P(itn), A::P(ni), A::P(ntt)];
         self.go("grp_plan", (1, 1, 1), 1024, &plan)?;
@@ -1776,7 +2063,7 @@ impl Model {
         let b = &self.b;
         let (h, blocks) = (self.p(&b.h), self.p(&b.blocks));
         let (ids, emb, en) = (self.p(&self.st.ids), self.p(&self.embed), self.p(&self.embed_norm));
-        self.go("embed", (n, 1, 1), 256, &[A::P(ids), A::P(emb), A::P(en), A::P(h)])?;
+        self.go("embed", (n, 1, 1), 256, &[A::P(ids), A::P(emb), A::I(self.embed_q8 as i32), A::P(en), A::P(h)])?;
         let blk = |i: usize| blocks.f(i * MAX_TOK * H);
         let copy = |src: P, dst: P| self.copy(src, dst, nh);
         let mut vi = 0;

@@ -335,7 +335,14 @@ impl DSpark {
             "ds_block_in",
             (rows, 1, 1),
             256,
-            &[A::P(pi(&self.anchor)), A::P(w(&m.embed)), A::P(w(&m.embed_norm)), A::P(w(&self.mask)), A::P(x)],
+            &[
+                A::P(pi(&self.anchor)),
+                A::P(P::of(s, &m.embed)),
+                A::I(m.embed_q8 as i32),
+                A::P(w(&m.embed_norm)),
+                A::P(w(&self.mask)),
+                A::P(x),
+            ],
         )?;
         let (q, k, v, att, g, u) = (p(&self.q), p(&self.k), p(&self.v), p(&self.att), p(&self.g), p(&self.u));
         for (i, dl) in self.layers.iter().enumerate() {

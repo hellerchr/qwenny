@@ -29,8 +29,10 @@ pub fn resolve(model: &str) -> Result<PathBuf> {
     let missing: Vec<_> = NEEDED.iter().filter(|f| !dir.join(f).exists()).collect();
     ensure!(missing.is_empty(), "{} is not a model directory: no {:?}", dir.display(), missing);
     ensure!(
-        dir.join("model.safetensors").exists() || dir.join("model.safetensors.index.json").exists(),
-        "{} has no model.safetensors(.index.json): not a model directory",
+        dir.join("model.safetensors").exists()
+            || dir.join("model.safetensors.index.json").exists()
+            || std::fs::read_dir(&dir)?.any(|e| e.is_ok_and(|e| e.path().extension().is_some_and(|x| x == "gguf"))),
+        "{} has no model.safetensors(.index.json) or .gguf: not a model directory",
         dir.display()
     );
     crate::engine::ensure_supported(&dir)?;

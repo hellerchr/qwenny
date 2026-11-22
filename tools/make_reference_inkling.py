@@ -1,6 +1,6 @@
 """Reference outputs of Inkling 2 Mini (model_type inkling2_loop) from Transformers in float32, for the engine's checks.
 Usage: python make_reference_inkling.py <model dir> <fjordhaus dev.jsonl> <out.safetensors> [--gen=32] [--visits=0,1]
-  [--chunk=<tokens>] [--only=<prompts>] [--cut=<tokens>] [--margins]
+  [--chunk=<tokens>] [--only=<prompts>] [--cut=<tokens>] [--margins] [--gguf=<file>]
 Needs Transformers with inkling2_loop (huggingface/transformers PR #51050 until it is released).
 
 Transformers dequantizes the NVFP4 / MXFP8 experts to the model's dtype when it loads the checkpoint: ~100 GB in
@@ -9,6 +9,10 @@ GPU instead, dequantizing each expert when a token is routed to it, with the ari
 (Inkling2LoopDequantizeExperts); the other weights are the checkpoint's bf16 / f32 values in float32 (the embedding and
 the unembedding stay bf16 and are widened row block by row block; the embedding's table stays on the CPU). Every module computes in float32. Text only: the
 vision tower and the DSpark drafter (mtp.safetensors) are not loaded. ~20 GB of the GPU.
+
+--gguf=<file>: the weights of Unsloth's GGUF of the model (Inkling-2-Mini-UD-*.gguf) instead, for checking the engine
+on that file: its Q8_0 tensors (attention matrices, embedding, unembedding, the experts of layers 20-23) replace the
+checkpoint's, dequantized exactly to float32; the rest of the GGUF is the checkpoint's bits (inkling_model.load).
 
 Per prompt i: ids_i (prompt tokens), pos_i (positions with full logits), logits_i (logits at pos_i), argmax_i (argmax
 at every position), gen_i (greedy tokens after the prompt). The prompt is one forward (attention in blocks of 256
@@ -40,7 +44,7 @@ cut = int(opts["cut"]) if opts.get("cut") else None
 torch.backends.cuda.matmul.allow_tf32 = False
 torch.backends.cudnn.allow_tf32 = False
 
-model, cfg = load(model_dir)
+model, cfg = load(model_dir, gguf=opts.get("gguf"))
 
 # ---- layer visits, in call order
 visits, taps = [], {}

@@ -1,10 +1,18 @@
 """Inkling 2 Mini in Transformers, float32, with its NVFP4 / MXFP8 experts kept packed on the GPU (dequantized per
 routed expert as Transformers' load-time op does) and attention in blocks of query rows: what make_reference_inkling.py
-and dspark_ref.py run. load(model_dir) -> (model, text config)."""
+and dspark_ref.py run. load(model_dir) -> (model, text config).
+
+load(model_dir, gguf=<file>): the weights of Unsloth's GGUF (Inkling-2-Mini-UD-*.gguf) instead. Its F32 / BF16 tensors
+and its NVFP4 experts (layers 0-19) are the checkpoint's bits (a few experts are compared on load), so the model loads
+from model_dir as above and takes from the GGUF only its Q8_0 tensors, the checkpoint's values requantized: the attention
+matrices (q, k, v, rel, output, gate), the embedding, the unembedding and the experts of layers 20-23 (MXFP8 in the
+checkpoint), each value float32(f16 d) * int8 q in float32 (ggml's dequantize_row_q8_0). The experts and the unembedding
+stay int8 + f16 scales on the GPU and are dequantized per routed expert / row block; the embedding is float32 on the CPU."""
 import os
 import re
 import types
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 from safetensors import safe_open
@@ -14,7 +22,29 @@ from transformers.models.inkling2_loop import modeling_inkling2_loop as M
 dev = torch.device("cuda")
 
 
-def load(model_dir):
+# the checkpoint's Q8_0-requantized matrices: vendor name (under model.llm.layers.L.attn.) -> GGUF name (under blk.L.)
+GGUF_ATTN = {"wq_du": "attn_q", "wk_dv": "attn_k", "wv_dv": "attn_v", "wr_du": "attn_rel", "wo_ud": "attn_output",
+             "gate_attn": "attn_gate"}
+GGUF_EXPERTS = {"w13": "ffn_gate_up_exps", "w2": "ffn_down_exps"}
+
+
+def load(model_dir, gguf=None):
+    g = None
+    if gguf is not None:
+        from gguf_read import Gguf, interleave
+        g = Gguf(gguf)
+        from_gguf = set()  # the GGUF's tensors used
+
+        def q8_f32(name, rows=None):
+            """a Q8_0 matrix (its first `rows` rows) as float32 [rows][cols] on the CPU, 8,192 rows at a time"""
+            t = g.tensors[name]
+            rows = t.shape[0] if rows is None else rows
+            out = torch.empty(rows, t.shape[-1], dtype=torch.float32)
+            for r in range(0, rows, 8192):
+                d, q = g.q8_raw(name, r, min(8192, rows - r))
+                out[r:r + len(d)] = torch.from_numpy(d.astype(np.float32)[:, :, None] * q.astype(np.float32)).flatten(1)
+            from_gguf.add(name)
+            return out
     cfg = AutoConfig.from_pretrained(model_dir).get_text_config()
     cfg._attn_implementation = "eager"
     with torch.device("meta"):
@@ -96,6 +126,8 @@ def load(model_dir):
                 continue
             if m := EXPERT.match(key):
                 layer, which, part = int(m[1]), m[2], m[3] or ""
+                if g is not None and g.tensors[f"blk.{layer}.{GGUF_EXPERTS[which]}.weight"].type_name == "Q8_0":
+                    continue  # the GGUF's, below
                 packed.setdefault(layer, {}).setdefault(which, {})[part] = f.get_tensor(key).to(dev)
                 continue
             if key.startswith("model.llm.middle_cycle_cross_pass"):
@@ -103,15 +135,59 @@ def load(model_dir):
                 continue
             name = rename(key)
             t = f.get_tensor(key)
+            if g is not None and (m := re.fullmatch(r"model\.llm\.layers\.(\d+)\.attn\.(\w+)\.weight", key)) \
+                    and m[2] in GGUF_ATTN:
+                t = q8_f32(f"blk.{m[1]}.{GGUF_ATTN[m[2]]}.weight")
+            if g is not None and key == "model.llm.embed.weight":
+                t = q8_f32("token_embd.weight")
+            if g is not None and key == "model.llm.unembed.weight":  # int8 + scales on the GPU (WideHead)
+                d, q = g.q8_raw("output.weight", 0, cfg.unpadded_vocab_size)
+                head_q8 = torch.from_numpy(q).to(dev).flatten(1), torch.from_numpy(d).to(dev)
+                from_gguf.add("output.weight")
+                t = t[: cfg.unpadded_vocab_size]
             if name == "lm_head.weight":
                 t = t[: cfg.unpadded_vocab_size]
             # the embedding stays on the CPU (its rows are looked up there): 0.9 GB more room for the activations
-            t = t.contiguous() if name == "model.embed_tokens.weight" else t.to(dev).contiguous()
+            # (the GGUF's unembedding replaces the checkpoint's: that one stays on the CPU until then)
+            on_cpu = name == "model.embed_tokens.weight" or (g is not None and name == "lm_head.weight")
+            t = t.contiguous() if on_cpu else t.to(dev).contiguous()
             put(name, t if name in WIDE else t.float())
         # (2 * loop layers, H) [query, mlp] and [key, value] per loop layer -> (loop layers, 4, H) [q, k, v, mlp]
         q = queries["middle_cycle_cross_pass_queries"].unflatten(0, (-1, 2))
         kv = queries["middle_cycle_cross_pass_kv_queries"].unflatten(0, (-1, 2))
         put("model.message_input.query", torch.cat([q[:, :1], kv, q[:, 1:]], dim=1).float().to(dev).contiguous())
+
+    if g is not None:
+        for layer in range(cfg.num_hidden_layers):
+            for which, gname in GGUF_EXPERTS.items():
+                name = f"blk.{layer}.{gname}.weight"
+                t = g.tensors[name]
+                if t.type_name == "Q8_0":  # [128][rows][cols / 32] f16 and [128][rows][cols] int8 in the vendor's row order
+                    n, rows = t.shape[0], t.shape[1]
+                    p = packed.setdefault(layer, {}).setdefault(which, {})
+                    p[""] = torch.empty(n, rows, t.shape[2], dtype=torch.int8, device=dev)
+                    p["_scale"] = torch.empty(n, rows, t.shape[2] // 32, dtype=torch.float16, device=dev)
+                    for e in range(n):
+                        d, q = g.q8_raw(name, e * rows, rows)
+                        if which == "w13":
+                            d, q = interleave(d), interleave(q)
+                        p[""][e] = torch.from_numpy(np.ascontiguousarray(q)).flatten(1).to(dev)
+                        p["_scale"][e] = torch.from_numpy(np.ascontiguousarray(d)).to(dev)
+                    from_gguf.add(name)
+                    continue
+                # NVFP4: the checkpoint's bytes, kept; a first and a last expert compared with the GGUF's
+                assert t.type_name == "NVFP4", name
+                p, rows = packed[layer][which], t.shape[1]
+                factor = p["_amax"].float() / p["_outer_scale_denominator"].float()
+                assert torch.equal(factor.cpu(), torch.from_numpy(g.f32(f"blk.{layer}.{gname}.scale").copy())), name
+                for e in (0, t.shape[0] - 1) if layer in (0, cfg.num_hidden_layers - 1) or layer % 7 == 0 else ():
+                    codes, scales = g.nvfp4_vendor(name, e * rows, rows)
+                    if which == "w13":
+                        codes, scales = interleave(codes), interleave(scales)
+                    assert np.array_equal(p[""][e].view(torch.uint8).cpu().numpy(), codes), (name, e)
+                    assert np.array_equal(p["_scale"][e].view(torch.uint8).cpu().numpy(), scales), (name, e)
+        q8 = {n for n, t in g.tensors.items() if t.type_name == "Q8_0"}
+        assert q8 == from_gguf, sorted(q8 ^ from_gguf)[:10]
 
     missing = set(expected) - loaded
     assert not missing, f"not in the checkpoint: {sorted(missing)[:10]}"
@@ -133,7 +209,25 @@ def load(model_dir):
             return torch.cat([h @ self.weight[r : r + self.rows].float().T for r in range(0, self.weight.shape[0], self.rows)], -1)
 
 
-    model.lm_head = WideHead(model.lm_head.weight)
+    class Q8Head(torch.nn.Module):
+        """the GGUF's unembedding: int8 q [vocab][H] and f16 d [vocab][H / 32], dequantized row block by row block"""
+        def __init__(self, q, d, rows=16384):
+            super().__init__()
+            self.q, self.d, self.rows = q, d, rows
+
+        def block(self, r):
+            q, d = self.q[r : r + self.rows], self.d[r : r + self.rows]
+            return (q.float().view(*d.shape, 32) * d.float()[..., None]).flatten(1)
+
+        def forward(self, h):
+            h = h.float()
+            return torch.cat([h @ self.block(r).T for r in range(0, self.q.shape[0], self.rows)], -1)
+
+
+    if g is None:
+        model.lm_head = WideHead(model.lm_head.weight)
+    else:
+        model.lm_head = Q8Head(*head_q8)
 
     # ---- experts: dequantized one at a time, as Inkling2LoopDequantizeExperts does for all of them on load
     E2M1 = torch.tensor((0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0), device=dev)
@@ -150,6 +244,8 @@ def load(model_dir):
             factor = p["_amax"].float() / p["_outer_scale_denominator"].float()
             values = BYTE_TO_VALUES[weight.to(torch.uint8).long()].view(*block_scale.shape, 16) * block_scale[..., None]
             values = values * factor[e]
+        elif weight.dtype == torch.int8:  # Q8_0 (the GGUF's): int8 values, an f16 scale per 32
+            values = weight.float().view(*block_scale.shape, 32) * block_scale[..., None]
         else:  # MXFP8: E4M3 values, a power-of-two scale 2^(s - 127) per 32
             values = weight.float().view(*block_scale.shape, 32) * torch.exp2(block_scale - 127)[..., None]
         return values.reshape(rows, -1).float()
@@ -227,7 +323,8 @@ def load(model_dir):
         del ex._parameters["gate_up_proj"], ex._parameters["down_proj"]
         ex.layer = i
         ex.forward = types.MethodType(experts_forward, ex)
-        print(f"layer {i}: {type(layer).__name__}, experts {'NVFP4' if '_amax' in packed[i]['w13'] else 'MXFP8'}")
+        kind = "NVFP4" if "_amax" in packed[i]["w13"] else "Q8_0" if packed[i]["w13"][""].dtype == torch.int8 else "MXFP8"
+        print(f"layer {i}: {type(layer).__name__}, experts {kind}")
 
     left = [n for n, p in list(model.named_parameters()) + list(model.named_buffers()) if p.device.type == "meta"]
     assert model.model.embed_tokens.weight.device.type == "cpu"

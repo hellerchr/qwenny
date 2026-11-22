@@ -172,14 +172,23 @@ GEMV(16)
 // Norms. One block of 256 threads per token.
 
 // Normed embedding: y = w * e / rms(e), e the bf16 row of token ids[t]
-extern "C" __global__ void __launch_bounds__(256) embed(const int* ids, const uint16_t* emb, const uint16_t* w, float* y) {
+// Value c of embedding row `id`: bf16 rows, or (q8) a GGUF's Q8_0 rows of H / 32 blocks (an f16 scale, 32 int8)
+__device__ __forceinline__ float emb_at(const uint8_t* emb, int q8, int id, int c) {
+    if (!q8) return bf(((const uint16_t*)emb)[(size_t)id * H + c]);
+    const uint8_t* b = emb + (size_t)id * (H / 32 * 34) + (c / 32) * 34;
+    return __half2float(*(const __half*)b) * (float)(int8_t)b[2 + c % 32];
+}
+extern "C" __global__ void __launch_bounds__(256) embed(const int* ids, const uint8_t* emb, int q8, const uint16_t* w,
+                                                        float* y) {
     __shared__ float sh[32];
-    int t = blockIdx.x;
-    const uint16_t* e = emb + (size_t)ids[t] * H;
+    int t = blockIdx.x, id = ids[t];
     float ss = 0.f;
-    for (int i = threadIdx.x; i < H; i += 256) ss += bf(e[i]) * bf(e[i]);
+    for (int i = threadIdx.x; i < H; i += 256) {
+        float e = emb_at(emb, q8, id, i);
+        ss += e * e;
+    }
     float r = rsqrtf(block_sum(ss, sh) / H + EPS);
-    for (int i = threadIdx.x; i < H; i += 256) y[(size_t)t * H + i] = bf(w[i]) * (bf(e[i]) * r);
+    for (int i = threadIdx.x; i < H; i += 256) y[(size_t)t * H + i] = bf(w[i]) * (emb_at(emb, q8, id, i) * r);
 }
 
 // y = w * x / rms(x) (w bf16; null: unweighted)
@@ -533,17 +542,38 @@ __device__ __forceinline__ float e4m3(uint32_t b) {
     uint32_t h = ((b & 0x80) << 8) | ((b & 0x7f) << 7);
     return __half2float(*(__half*)&h) * 256.f;
 }
+// The 8-bit expert formats (template int FP4: 1 NVFP4, 0 MXFP8, 2 Q8_0). MXFP8: E4M3 values (fp8x2 / fp8x4 give them
+// / 256) and an E8M0 scale byte per 32; Q8_0 (a GGUF's): int8 values and an f16 scale per 32, scale [NE][rows][K / 32]
+// as f16. v8x2 / v8x4: the values, scale8: the block's scale (MXFP8's times 256).
+template <int F>
+__device__ __forceinline__ float2 v8x2(uint32_t two) {
+    if (F == 2) return make_float2((float)(int8_t)two, (float)(int8_t)(two >> 8));
+    return fp8x2(two);
+}
+template <int F>
+__device__ __forceinline__ void v8x4(uint32_t w, float* v) {
+    if (F == 2) {
+        v[0] = (float)(int8_t)w, v[1] = (float)(int8_t)(w >> 8), v[2] = (float)(int8_t)(w >> 16), v[3] = (float)(int8_t)(w >> 24);
+    } else {
+        fp8x4(w, v);
+    }
+}
+template <int F>
+__device__ __forceinline__ float scale8(const uint8_t* sc, size_t i) {
+    if (F == 2) return __half2float(__ldg((const __half*)sc + i));
+    return exp2f((float)__ldg(sc + i) - 127.f) * 256.f;
+}
 
 // Row r of expert e of a packed projection (K columns) dotted with x (in shared memory), by one warp.
 // NVFP4: w [NE][rows][K / 2] two E2M1 codes per byte (even element low), scale [NE][rows][K / 16] E4M3, a factor per
 // expert (amax / denominator). MXFP8: w [NE][rows][K] E4M3, scale [NE][rows][K / 32] E8M0 (2^(s - 127)). Each block's
 // products are summed before its scale (the same values as Transformers' dequantized weights, summed in another
 // order).
-template <bool FP4>
+template <int FP4>
 __device__ __forceinline__ float expert_row(const uint8_t* w, const uint8_t* sc, float factor, int rows, int K, int e,
                                             int r, const float* xs, int lane) {
     float acc = 0.f;
-    if (FP4) {
+    if (FP4 == 1) {
         const uint8_t* wr = w + ((size_t)e * rows + r) * (K / 2);
         const uint8_t* sr = sc + ((size_t)e * rows + r) * (K / 16);
         for (int b = lane; b < K / 16; b += 32) {
@@ -565,9 +595,8 @@ __device__ __forceinline__ float expert_row(const uint8_t* w, const uint8_t* sc,
         acc *= factor;
     } else {
         const uint8_t* wr = w + ((size_t)e * rows + r) * K;
-        const uint8_t* sr = sc + ((size_t)e * rows + r) * (K / 32);
         for (int b = lane; b < K / 32; b += 32) {
-            float bs = exp2f((float)__ldg(sr + b) - 127.f) * 256.f;
+            float bs = scale8<FP4>(sc, ((size_t)e * rows + r) * (K / 32) + b);
             const uint4* q = (const uint4*)(wr + b * 32);
             const float4* xp = (const float4*)(xs + b * 32);
             float s = 0.f;
@@ -578,7 +607,7 @@ __device__ __forceinline__ float expert_row(const uint8_t* w, const uint8_t* sc,
 #pragma unroll
                 for (int j = 0; j < 4; j++) {
                     float4 xv = xp[u * 4 + j];
-                    float2 a = fp8x2(vv[j] & 0xffff), c = fp8x2(vv[j] >> 16);
+                    float2 a = v8x2<FP4>(vv[j] & 0xffff), c = v8x2<FP4>(vv[j] >> 16);
                     s += a.x * xv.x + a.y * xv.y + c.x * xv.z + c.y * xv.w;
                 }
             }
@@ -591,7 +620,7 @@ __device__ __forceinline__ float expert_row(const uint8_t* w, const uint8_t* sc,
 // act[pair][FF] for the step's (token, k) pairs: gate and up rows of expert idx[pair] (the checkpoint interleaves them:
 // row 2i gate i, row 2i + 1 up i), act = softcap(gate, 4) sigmoid(gate) softcap(up, 25). grid (FF / 8, n * TOPK),
 // 256 threads: a warp per intermediate unit.
-template <bool FP4>
+template <int FP4>
 __device__ void moe_up(const float* x, const int* idx, const uint8_t* w, const uint8_t* sc, const float* factor,
                        float* act) {
     __shared__ __align__(16) float xs[H];
@@ -599,7 +628,7 @@ __device__ void moe_up(const float* x, const int* idx, const uint8_t* w, const u
     for (int c = threadIdx.x; c < H; c += 256) xs[c] = x[(size_t)t * H + c];
     __syncthreads();
     int u = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32;
-    float f = FP4 ? factor[e] : 1.f;
+    float f = FP4 == 1 ? factor[e] : 1.f;
     float g = expert_row<FP4>(w, sc, f, 2 * FF, H, e, 2 * u, xs, lane);
     float up = expert_row<FP4>(w, sc, f, 2 * FF, H, e, 2 * u + 1, xs, lane);
     if (lane == 0) {
@@ -609,15 +638,19 @@ __device__ void moe_up(const float* x, const int* idx, const uint8_t* w, const u
 }
 extern "C" __global__ void __launch_bounds__(256) moe_up_fp4(const float* x, const int* idx, const uint8_t* w,
                                                              const uint8_t* sc, const float* factor, float* act) {
-    moe_up<true>(x, idx, w, sc, factor, act);
+    moe_up<1>(x, idx, w, sc, factor, act);
 }
 extern "C" __global__ void __launch_bounds__(256) moe_up_fp8(const float* x, const int* idx, const uint8_t* w,
                                                              const uint8_t* sc, const float* factor, float* act) {
-    moe_up<false>(x, idx, w, sc, factor, act);
+    moe_up<0>(x, idx, w, sc, factor, act);
+}
+extern "C" __global__ void __launch_bounds__(256) moe_up_q8(const float* x, const int* idx, const uint8_t* w,
+                                                            const uint8_t* sc, const float* factor, float* act) {
+    moe_up<2>(x, idx, w, sc, factor, act);
 }
 
 // y[pair][H] = down rows of expert idx[pair] . act[pair], times the pair's routing weight. grid (H / 8, n * TOPK)
-template <bool FP4>
+template <int FP4>
 __device__ void moe_down(const float* act, const int* idx, const float* wt, const uint8_t* w, const uint8_t* sc,
                          const float* factor, float* y) {
     __shared__ __align__(16) float xs[FF];
@@ -625,18 +658,23 @@ __device__ void moe_down(const float* act, const int* idx, const float* wt, cons
     for (int c = threadIdx.x; c < FF; c += 256) xs[c] = act[(size_t)pair * FF + c];
     __syncthreads();
     int r = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32;
-    float v = expert_row<FP4>(w, sc, FP4 ? factor[e] : 1.f, H, FF, e, r, xs, lane);
+    float v = expert_row<FP4>(w, sc, FP4 == 1 ? factor[e] : 1.f, H, FF, e, r, xs, lane);
     if (lane == 0) y[(size_t)pair * H + r] = v * wt[pair];
 }
 extern "C" __global__ void __launch_bounds__(256) moe_down_fp4(const float* act, const int* idx, const float* wt,
                                                                const uint8_t* w, const uint8_t* sc,
                                                                const float* factor, float* y) {
-    moe_down<true>(act, idx, wt, w, sc, factor, y);
+    moe_down<1>(act, idx, wt, w, sc, factor, y);
 }
 extern "C" __global__ void __launch_bounds__(256) moe_down_fp8(const float* act, const int* idx, const float* wt,
                                                                const uint8_t* w, const uint8_t* sc,
                                                                const float* factor, float* y) {
-    moe_down<false>(act, idx, wt, w, sc, factor, y);
+    moe_down<0>(act, idx, wt, w, sc, factor, y);
+}
+extern "C" __global__ void __launch_bounds__(256) moe_down_q8(const float* act, const int* idx, const float* wt,
+                                                              const uint8_t* w, const uint8_t* sc,
+                                                              const float* factor, float* y) {
+    moe_down<2>(act, idx, wt, w, sc, factor, y);
 }
 
 // out[t] = sum over the token's 8 pairs (in expert order, as Transformers adds them), [N][H]
@@ -988,7 +1026,7 @@ extern "C" __global__ void __launch_bounds__(256) ds_ctx_kv(float* k, const floa
 
 // The block's inputs, DS_BLOCK rows per drafted sequence b: row 0 the anchor's normed embedding (the target's),
 // rows 1.. the mask embedding. grid (B * DS_BLOCK), 256 threads.
-extern "C" __global__ void __launch_bounds__(256) ds_block_in(const int* anchor, const uint16_t* emb,
+extern "C" __global__ void __launch_bounds__(256) ds_block_in(const int* anchor, const uint8_t* emb, int q8,
                                                               const uint16_t* emb_norm, const uint16_t* mask, float* x) {
     __shared__ float sh[32];
     int r = blockIdx.x, b = r / DS_BLOCK, i = r % DS_BLOCK;
@@ -997,11 +1035,14 @@ extern "C" __global__ void __launch_bounds__(256) ds_block_in(const int* anchor,
         for (int c = threadIdx.x; c < H; c += 256) y[c] = bf(mask[c]);
         return;
     }
-    const uint16_t* e = emb + (size_t)anchor[b] * H;
+    int id = anchor[b];
     float ss = 0.f;
-    for (int c = threadIdx.x; c < H; c += 256) ss += bf(e[c]) * bf(e[c]);
+    for (int c = threadIdx.x; c < H; c += 256) {
+        float e = emb_at(emb, q8, id, c);
+        ss += e * e;
+    }
     float rr = rsqrtf(block_sum(ss, sh) / H + EPS);
-    for (int c = threadIdx.x; c < H; c += 256) y[c] = bf(emb_norm[c]) * (bf(e[c]) * rr);
+    for (int c = threadIdx.x; c < H; c += 256) y[c] = bf(emb_norm[c]) * (emb_at(emb, q8, id, c) * rr);
 }
 
 // The block's queries and keys: per-head norms and rotary at P_b + i. q [B*8][NH][HD], k [B*8][NKV][HD].
@@ -1181,14 +1222,14 @@ extern "C" __global__ void ds_transpose_bf16(const float* x, uint16_t* y, int R,
 // ---- the experts of a decode step, lane-major: each lane holds its column blocks of the tokens' inputs in registers
 // and streams R rows of the expert against them (the inputs read once per R rows, R loads in flight per lane).
 // rows of expert e from r0; c <= NT inputs xs[t] (global); acc[j][t] = row r0 + j . xs[t], summed over the warp.
-template <bool FP4, int K, int R, int NT>
+template <int FP4, int K, int R, int NT>
 __device__ __forceinline__ void exp_rows(const uint8_t* __restrict__ w, const uint8_t* __restrict__ sc, int rows, int e,
                                          int r0, const float* const* xs, int c, int lane, float (&acc)[R][NT]) {
 #pragma unroll
     for (int j = 0; j < R; j++)
 #pragma unroll
         for (int t = 0; t < NT; t++) acc[j][t] = 0.f;
-    constexpr int VB = FP4 ? 16 : 32;  // values per scale block
+    constexpr int VB = FP4 == 1 ? 16 : 32;  // values per scale block
     constexpr int NB = K / VB, IT = (NB + 31) / 32;
 #pragma unroll 1
     for (int it = 0; it < IT; it++) {
@@ -1211,19 +1252,19 @@ __device__ __forceinline__ void exp_rows(const uint8_t* __restrict__ w, const ui
         for (int j = 0; j < R; j++) {
             size_t row = (size_t)e * rows + r0 + j;
             float wv[VB], bs;
-            if (FP4) {
+            if (FP4 == 1) {
                 uint2 q = __ldg((const uint2*)(w + row * (K / 2) + b * 8));
                 bs = e4m3(__ldg(sc + row * NB + b)) * 16384.f;
                 fp4x8(q.x, wv), fp4x8(q.y, wv + 8);
             } else {
                 const uint4* qp = (const uint4*)(w + row * K + b * 32);
-                bs = exp2f((float)__ldg(sc + row * NB + b) - 127.f) * 256.f;
+                bs = scale8<FP4>(sc, row * NB + b);
 #pragma unroll
                 for (int u = 0; u < 2; u++) {
                     uint4 q = __ldg(qp + u);
                     uint32_t qq[4] = {q.x, q.y, q.z, q.w};
 #pragma unroll
-                    for (int i = 0; i < 4; i++) fp8x4(qq[i], wv + u * 16 + 4 * i);
+                    for (int i = 0; i < 4; i++) v8x4<FP4>(qq[i], wv + u * 16 + 4 * i);
                 }
             }
 #pragma unroll
@@ -1251,7 +1292,7 @@ __device__ __forceinline__ void exp_rows(const uint8_t* __restrict__ w, const ui
 
 // Up products of the step's distinct experts (dec_route's plan): block (row block, u), 8 warps of EXP_R(NT) rows each
 // (gate and up rows interleaved: row 2i gate i, 2i + 1 up i); act[pair][FF]. grid (2 FF / (8 R), n * TOPK).
-template <bool FP4, int NT, int R = EXP_R(NT)>
+template <int FP4, int NT, int R = EXP_R(NT)>
 __device__ void exp_up(const float* x, const int* uexp, const int* ustart, const int* upair, const int* nu,
                        const uint8_t* w, const uint8_t* sc, const float* factor, float* act) {
     int u = blockIdx.y;
@@ -1264,7 +1305,7 @@ __device__ void exp_up(const float* x, const int* uexp, const int* ustart, const
     int r0 = (blockIdx.x * 8 + threadIdx.x / 32) * R, lane = threadIdx.x % 32;
     float acc[R][NT];
     exp_rows<FP4, H, R, NT>(w, sc, 2 * FF, e, r0, xs, c, lane, acc);
-    float f = FP4 ? factor[e] : 1.f;
+    float f = FP4 == 1 ? factor[e] : 1.f;
     if (lane == 0)
 #pragma unroll
         for (int j = 0; j < R; j += 2)
@@ -1278,7 +1319,7 @@ __device__ void exp_up(const float* x, const int* uexp, const int* ustart, const
 }
 
 // Down products likewise: y[pair][H] = rows . act[pair] times the pair's weight. grid (H / (8 R), n * TOPK)
-template <bool FP4, int NT, int R = EXP_R(NT)>
+template <int FP4, int NT, int R = EXP_R(NT)>
 __device__ void exp_down(const float* act, const float* wt, const int* uexp, const int* ustart, const int* upair,
                          const int* nu, const uint8_t* w, const uint8_t* sc, const float* factor, float* y) {
     int u = blockIdx.y;
@@ -1291,7 +1332,7 @@ __device__ void exp_down(const float* act, const float* wt, const int* uexp, con
     int r0 = (blockIdx.x * 8 + threadIdx.x / 32) * R, lane = threadIdx.x % 32;
     float acc[R][NT];
     exp_rows<FP4, FF, R, NT>(w, sc, H, e, r0, xs, c, lane, acc);
-    float f = FP4 ? factor[e] : 1.f;
+    float f = FP4 == 1 ? factor[e] : 1.f;
     if (lane == 0)
 #pragma unroll
         for (int j = 0; j < R; j++)
@@ -1303,36 +1344,29 @@ __device__ void exp_down(const float* act, const float* wt, const int* uexp, con
             }
 }
 
-#define EXP(NT)                                                                                                      \
+#define EXP(NT, F, FMT)                                                                                              \
     extern "C" __global__ void __launch_bounds__(256)                                                               \
-        exp_up_fp4_t##NT(const float* x, const int* uexp, const int* ustart, const int* upair, const int* nu,       \
-                         const uint8_t* w, const uint8_t* sc, const float* factor, float* act) {                    \
-        exp_up<true, NT>(x, uexp, ustart, upair, nu, w, sc, factor, act);                                           \
+        exp_up_##F##_t##NT(const float* x, const int* uexp, const int* ustart, const int* upair, const int* nu,     \
+                           const uint8_t* w, const uint8_t* sc, const float* factor, float* act) {                  \
+        exp_up<FMT, NT>(x, uexp, ustart, upair, nu, w, sc, factor, act);                                            \
     }                                                                                                                \
     extern "C" __global__ void __launch_bounds__(256)                                                               \
-        exp_up_fp8_t##NT(const float* x, const int* uexp, const int* ustart, const int* upair, const int* nu,       \
-                         const uint8_t* w, const uint8_t* sc, const float* factor, float* act) {                    \
-        exp_up<false, NT>(x, uexp, ustart, upair, nu, w, sc, factor, act);                                          \
-    }                                                                                                                \
-    extern "C" __global__ void __launch_bounds__(256)                                                               \
-        exp_down_fp4_t##NT(const float* act, const float* wt, const int* uexp, const int* ustart, const int* upair, \
-                           const int* nu, const uint8_t* w, const uint8_t* sc, const float* factor, float* y) {     \
-        exp_down<true, NT>(act, wt, uexp, ustart, upair, nu, w, sc, factor, y);                                     \
-    }                                                                                                                \
-    extern "C" __global__ void __launch_bounds__(256)                                                               \
-        exp_down_fp8_t##NT(const float* act, const float* wt, const int* uexp, const int* ustart, const int* upair, \
-                           const int* nu, const uint8_t* w, const uint8_t* sc, const float* factor, float* y) {     \
-        exp_down<false, NT>(act, wt, uexp, ustart, upair, nu, w, sc, factor, y);                                    \
+        exp_down_##F##_t##NT(const float* act, const float* wt, const int* uexp, const int* ustart,                 \
+                             const int* upair, const int* nu, const uint8_t* w, const uint8_t* sc,                  \
+                             const float* factor, float* y) {                                                       \
+        exp_down<FMT, NT>(act, wt, uexp, ustart, upair, nu, w, sc, factor, y);                                      \
     }
-EXP(1)
+EXP(1, fp4, 1)
+EXP(1, fp8, 0)
+EXP(1, q8, 2)
 
 // exp_rows over virtual rows of 2 physical rows (2 NB scale blocks a lane strides over: no lane idles while another
 // does a third pass over a row of 72 blocks); acc[j][t] for physical rows r0 .. r0 + R (R even)
-template <bool FP4, int K, int R, int NT>
+template <int FP4, int K, int R, int NT>
 __device__ __forceinline__ void exp_rows_v(const uint8_t* __restrict__ w, const uint8_t* __restrict__ sc, int rows,
                                            int e, int r0, const float* const* xs, int c, int lane,
                                            float (&acc)[R][NT]) {
-    static_assert(FP4, "NVFP4 only");
+    static_assert(FP4 == 1, "NVFP4 only");
 #pragma unroll
     for (int j = 0; j < R; j++)
 #pragma unroll
@@ -1382,7 +1416,7 @@ __device__ __forceinline__ void exp_rows_v(const uint8_t* __restrict__ w, const 
 }
 
 // exp_up / exp_down over work items (route_plan's: an expert and at most ITEM_T of its tokens): block (row block, item)
-template <bool FP4, int R, int NT>
+template <int FP4, int R, int NT>
 __device__ void item_up(const float* x, const int* iexp, const int* ip0, const int* ic, const int* ni, const int* upair,
                         const uint8_t* w, const uint8_t* sc, const float* factor, float* act) {
     int u = blockIdx.y;
@@ -1394,9 +1428,9 @@ __device__ void item_up(const float* x, const int* iexp, const int* ip0, const i
     __syncthreads();
     int r0 = (blockIdx.x * 8 + threadIdx.x / 32) * R, lane = threadIdx.x % 32;
     float acc[R][NT];
-    if constexpr (FP4) exp_rows_v<true, H, R, NT>(w, sc, 2 * FF, e, r0, xs, c, lane, acc);
+    if constexpr (FP4 == 1) exp_rows_v<1, H, R, NT>(w, sc, 2 * FF, e, r0, xs, c, lane, acc);
     else exp_rows<FP4, H, R, NT>(w, sc, 2 * FF, e, r0, xs, c, lane, acc);
-    float f = FP4 ? factor[e] : 1.f;
+    float f = FP4 == 1 ? factor[e] : 1.f;
     if (lane == 0)
 #pragma unroll
         for (int j = 0; j < R; j += 2)
@@ -1408,7 +1442,7 @@ __device__ void item_up(const float* x, const int* iexp, const int* ip0, const i
                     tanhf(g / GATE_SOFTCAP) * GATE_SOFTCAP * (1.f / (1.f + expf(-g))) * (tanhf(up / UP_SOFTCAP) * UP_SOFTCAP);
             }
 }
-template <bool FP4, int R, int NT>
+template <int FP4, int R, int NT>
 __device__ void item_down(const float* act, const float* wt, const int* iexp, const int* ip0, const int* ic,
                           const int* ni, const int* upair, const uint8_t* w, const uint8_t* sc, const float* factor,
                           float* y) {
@@ -1421,9 +1455,9 @@ __device__ void item_down(const float* act, const float* wt, const int* iexp, co
     __syncthreads();
     int r0 = (blockIdx.x * 8 + threadIdx.x / 32) * R, lane = threadIdx.x % 32;
     float acc[R][NT];
-    if constexpr (FP4) exp_rows_v<true, FF, R, NT>(w, sc, H, e, r0, xs, c, lane, acc);
+    if constexpr (FP4 == 1) exp_rows_v<1, FF, R, NT>(w, sc, H, e, r0, xs, c, lane, acc);
     else exp_rows<FP4, FF, R, NT>(w, sc, H, e, r0, xs, c, lane, acc);
-    float f = FP4 ? factor[e] : 1.f;
+    float f = FP4 == 1 ? factor[e] : 1.f;
     if (lane == 0)
 #pragma unroll
         for (int j = 0; j < R; j++)
@@ -1450,8 +1484,9 @@ __device__ void item_down(const float* act, const float* wt, const int* iexp, co
                       float* y) {                                                                                    \
         item_down<FP4, ITEM_R, 2>(act, wt, iexp, ip0, ic, ni, upair, w, sc, factor, y);                             \
     }
-ITEMS(fp4, true)
-ITEMS(fp8, false)
+ITEMS(fp4, 1)
+ITEMS(fp8, 0)
+ITEMS(q8, 2)
 
 // =================================================================================================================
 // Tensor-core products for steps of 2 to 8 tokens: y[t][M] (+)= x[t][K] . W^T with W bf16 repacked in mma A-fragment
@@ -1541,20 +1576,117 @@ __device__ __forceinline__ void tc_gemv(const float* __restrict__ x, int xstride
         *p = add ? *p + s : s;
     }
 }
+// Q8_0 matrices (a GGUF's dense weights: int8 values, an f16 scale per 32 of a row) packed for the tensor-core
+// products: blocks [ceil(M / 16)][K / 32] of Q8B bytes, a block = 32 lanes' uint4 (the A fragments of its two 16 x 16
+// tiles as int8: lane (g, q) bytes 0-7 tile 0's rows g, g + 8 at columns 2q, 2q + 1, then 2q + 8, 2q + 9 in mma order,
+// bytes 8-15 tile 1's) and then the 16 rows' f16 scales (q8_pack on the host).
+#define Q8B 544
+// a word's 4 int8 as two packed pairs of 16-bit values (exact: |q| <= 127 is exact in bf16 and f16)
+__device__ __forceinline__ void i8x4_bf2(uint32_t w, uint32_t& lo, uint32_t& hi) {
+    lo = pack_bf2((float)(int8_t)w, (float)(int8_t)(w >> 8));
+    hi = pack_bf2((float)(int8_t)(w >> 16), (float)(int8_t)(w >> 24));
+}
+// rows g, g + 8 of the block's tile t (0, 1) as a bf16 A fragment
+__device__ __forceinline__ uint4 q8_frag_bf(const uint4& v, int t) {
+    uint32_t a0, a1, a2, a3;
+    i8x4_bf2(t ? v.z : v.x, a0, a1);
+    i8x4_bf2(t ? v.w : v.y, a2, a3);
+    return make_uint4(a0, a1, a2, a3);
+}
+template <int R, int KS, int SPLIT>
+__device__ __forceinline__ void tc_gemv_q8(const float* __restrict__ x, int xstride, const uint8_t* __restrict__ P,
+                                           float* __restrict__ y, int ystride, int n, int M, int K, int add, int rt0) {
+    __shared__ float red[KS][R][16][8];
+    int warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane >> 2, q = lane & 3;
+    int NKB = K / 32, kper = (NKB + KS - 1) / KS, k0 = warp * kper, k1 = min(NKB, k0 + kper);
+    float c[R][4];
+#pragma unroll
+    for (int j = 0; j < R; j++) c[j][0] = c[j][1] = c[j][2] = c[j][3] = 0.f;
+    const float* xr = x + (size_t)g * xstride;
+    bool has = g < n;
+    for (int kb = k0; kb < k1; kb++) {
+        // B: token g, the block's two k tiles, each split into SPLIT bf16 parts
+        uint32_t b0[2][SPLIT], b1[2][SPLIT];
+#pragma unroll
+        for (int t = 0; t < 2; t++) {
+            float v[4] = {0.f, 0.f, 0.f, 0.f};
+            if (has) {
+                const float* xk = xr + kb * 32 + t * 16 + 2 * q;
+                float2 a = *(const float2*)xk, b = *(const float2*)(xk + 8);
+                v[0] = a.x, v[1] = a.y, v[2] = b.x, v[3] = b.y;
+            }
+#pragma unroll
+            for (int s = 0; s < SPLIT; s++) {
+                float h[4];
+#pragma unroll
+                for (int i = 0; i < 4; i++) h[i] = __bfloat162float(__float2bfloat16_rn(v[i]));
+                b0[t][s] = pack_bf2(h[0], h[1]);
+                b1[t][s] = pack_bf2(h[2], h[3]);
+#pragma unroll
+                for (int i = 0; i < 4; i++) v[i] -= h[i];
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < R; j++) {
+            const uint8_t* blk = P + ((size_t)(rt0 + j) * NKB + kb) * Q8B;
+            uint4 w = __ldg((const uint4*)blk + lane);
+            const __half* sc = (const __half*)(blk + 512);
+            float s0 = __half2float(sc[g]), s1 = __half2float(sc[g + 8]);
+            // each 16-wide slice in a fresh accumulator, the block's two summed in f32, then times the rows' scales
+            float u[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+            for (int t = 0; t < 2; t++) {
+                uint4 a = q8_frag_bf(w, t);
+                float tt[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+                for (int s = SPLIT - 1; s >= 0; s--) mma_bf16(tt, a, b0[t][s], b1[t][s]);
+#pragma unroll
+                for (int i = 0; i < 4; i++) u[i] += tt[i];
+            }
+            c[j][0] += u[0] * s0, c[j][1] += u[1] * s0, c[j][2] += u[2] * s1, c[j][3] += u[3] * s1;
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < R; j++) {
+        red[warp][j][g][2 * q] = c[j][0], red[warp][j][g][2 * q + 1] = c[j][1];
+        red[warp][j][g + 8][2 * q] = c[j][2], red[warp][j][g + 8][2 * q + 1] = c[j][3];
+    }
+    __syncthreads();
+    for (int e = threadIdx.x; e < R * 16 * 8; e += 32 * KS) {
+        int j = e / 128, r = (e / 8) % 16, t = e % 8, row = (rt0 + j) * 16 + r;
+        if (t >= n || row >= M) continue;
+        float s = 0.f;
+        for (int w = 0; w < KS; w++) s += red[w][j][r][t];
+        float* p = y + (size_t)t * ystride + row;
+        *p = add ? *p + s : s;
+    }
+}
 // The products of one matrix for n tokens in 8-token slices (grid y), and of a list of them (Segs, w = the packed
-// tiles, block0 in row tiles): the engine's dense products, decode steps and prompt chunks alike
+// tiles, block0 in row tiles): the engine's dense products, decode steps and prompt chunks alike. `add` bit 0:
+// accumulate into y; bit 1: a Q8_0 matrix (Q8B blocks), else bf16 tiles (tc_pack).
 #define TC(R, KS)                                                                                                    \
     extern "C" __global__ void __launch_bounds__(32 * KS)                                                           \
         tc_r##R##_k##KS(const float* x, const uint4* P, float* y, int n, int M, int K, int add) {                   \
         int c = blockIdx.y * 8;                                                                                      \
-        tc_gemv<R, KS, 3>(x + (size_t)c * K, K, P, y + (size_t)c * M, M, min(8, n - c), M, K, add, blockIdx.x * R);  \
+        if (add & 2)                                                                                                 \
+            tc_gemv_q8<R, KS, 3>(x + (size_t)c * K, K, (const uint8_t*)P, y + (size_t)c * M, M, min(8, n - c), M, K, \
+                                 add & 1, blockIdx.x * R);                                                           \
+        else                                                                                                         \
+            tc_gemv<R, KS, 3>(x + (size_t)c * K, K, P, y + (size_t)c * M, M, min(8, n - c), M, K, add & 1,           \
+                              blockIdx.x * R);                                                                       \
     }                                                                                                                \
     extern "C" __global__ void __launch_bounds__(32 * KS) tc_seg_r##R##_k##KS(const Segs* segs, int n) {            \
         int b = blockIdx.x, i = 0, c = blockIdx.y * 8;                                                               \
         while (i + 1 < segs->count && segs->s[i + 1].block0 <= b) i++;                                               \
         const Seg& g = segs->s[i];                                                                                   \
-        tc_gemv<R, KS, 3>(g.x + (size_t)c * g.xstride, g.xstride, (const uint4*)g.w, g.y + (size_t)c * g.ystride,   \
-                          g.ystride, min(8, n - c), g.rows, g.K, g.add, (b - g.block0) * R);                         \
+        if (g.add & 2)                                                                                               \
+            tc_gemv_q8<R, KS, 3>(g.x + (size_t)c * g.xstride, g.xstride, (const uint8_t*)g.w,                       \
+                                 g.y + (size_t)c * g.ystride, g.ystride, min(8, n - c), g.rows, g.K, g.add & 1,      \
+                                 (b - g.block0) * R);                                                                \
+        else                                                                                                         \
+            tc_gemv<R, KS, 3>(g.x + (size_t)c * g.xstride, g.xstride, (const uint4*)g.w,                            \
+                              g.y + (size_t)c * g.ystride, g.ystride, min(8, n - c), g.rows, g.K, g.add & 1,         \
+                              (b - g.block0) * R);                                                                   \
     }
 TC(1, 4)
 TC(1, 8)
@@ -1667,38 +1799,38 @@ extern "C" __global__ void __launch_bounds__(256) grp_pack_act(const float* gu, 
 // steps: the raw bytes (grp_raw: loads only, so that a warp has several k tiles' in flight) and their values
 struct GrpRaw {
     uint32_t w[2];  // per row: its 4 code bytes (FP4: bytes q and q + 4; FP8: 2q, 2q + 1, 2q + 8, 2q + 9)
-    uint8_t s[2];   // per row: the block's scale byte
+    uint16_t s[2];  // per row: the block's scale (a byte; Q8_0: f16 bits)
 };
-template <bool FP4, int K>
+template <int FP4, int K>
 __device__ __forceinline__ GrpRaw grp_raw(const uint8_t* w, const uint8_t* sc, size_t row, int kt, int q) {
     GrpRaw o;
 #pragma unroll
     for (int j = 0; j < 2; j++) {
         size_t r = row + 8 * j;
-        if (FP4) {
+        if (FP4 == 1) {
             const uint8_t* wr = w + r * (K / 2) + kt * 8;
             o.w[j] = (uint32_t)__ldg(wr + q) | ((uint32_t)__ldg(wr + q + 4) << 8);
             o.s[j] = __ldg(sc + r * (K / 16) + kt);
         } else {
             const uint8_t* wr = w + r * K + kt * 16;
             o.w[j] = (uint32_t)__ldg((const uint16_t*)(wr + 2 * q)) | ((uint32_t)__ldg((const uint16_t*)(wr + 2 * q + 8)) << 16);
-            o.s[j] = __ldg(sc + r * (K / 32) + kt / 2);
+            o.s[j] = FP4 == 2 ? __ldg((const uint16_t*)sc + r * (K / 32) + kt / 2) : __ldg(sc + r * (K / 32) + kt / 2);
         }
     }
     return o;
 }
-template <bool FP4>
+template <int FP4>
 __device__ __forceinline__ uint4 grp_a(const GrpRaw& o) {
     uint32_t a[2][2];
 #pragma unroll
     for (int j = 0; j < 2; j++) {
-        if (FP4) {
+        if (FP4 == 1) {
             float bs = e4m3(o.s[j]) * 16384.f;
             float2 lo = fp4x2(o.w[j] & 0xff), hi = fp4x2(o.w[j] >> 8);
             a[j][0] = pack_h2(lo.x * bs, lo.y * bs), a[j][1] = pack_h2(hi.x * bs, hi.y * bs);
         } else {
-            float bs = exp2f((float)o.s[j] - 127.f) * 256.f;
-            float2 lo = fp8x2(o.w[j] & 0xffff), hi = fp8x2(o.w[j] >> 16);
+            float bs = FP4 == 2 ? __half2float(*(const __half*)&o.s[j]) : exp2f((float)o.s[j] - 127.f) * 256.f;
+            float2 lo = v8x2<FP4>(o.w[j] & 0xffff), hi = v8x2<FP4>(o.w[j] >> 16);
             a[j][0] = pack_h2(lo.x * bs, lo.y * bs), a[j][1] = pack_h2(hi.x * bs, hi.y * bs);
         }
     }
@@ -1711,7 +1843,7 @@ __device__ __forceinline__ uint4 grp_a(const GrpRaw& o) {
 // speed). xp: grp_pack's fragments.
 #define GRP_R 1
 #define GRP_NB 8
-template <bool FP4, int M, int K>
+template <int FP4, int M, int K>
 __device__ __forceinline__ void grp_mm(const uint2* xp, const int* iexp, const int* it0, const int* itn, const int* ni,
                                        const uint8_t* w, const uint8_t* sc, const float* factor, float* y) {
     int u = blockIdx.y;
@@ -1747,7 +1879,7 @@ __device__ __forceinline__ void grp_mm(const uint2* xp, const int* iexp, const i
             }
         }
     }
-    float f = FP4 ? factor[e] : 1.f;
+    float f = FP4 == 1 ? factor[e] : 1.f;
     int r = rt * 16 + g;
 #pragma unroll
     for (int j = 0; j < GRP_T8; j++) {
@@ -1768,8 +1900,9 @@ __device__ __forceinline__ void grp_mm(const uint2* xp, const int* iexp, const i
                      const uint8_t* w, const uint8_t* sc, const float* factor, float* y) {                           \
         grp_mm<FP4, H, FF>(xp, iexp, it0, itn, ni, w, sc, factor, y);                                                \
     }
-GRP(fp4, true)
-GRP(fp8, false)
+GRP(fp4, 1)
+GRP(fp8, 0)
+GRP(q8, 2)
 
 // Dense products of a prompt step, as the grouped experts': x [n][K] as B fragments in tiles of 8 tokens (tcg_pack:
 // out[n / 8][K / 16][TCG_SPLIT][32]), then y[n][M] (+)= x . W^T with W's packed tiles (tc_pack) read once for
@@ -1841,6 +1974,77 @@ extern "C" __global__ void __launch_bounds__(256) tcg_mm(const uint2* xp, const 
                     mma_f16(t, a, b[i][j].x, b[i][j].y);
 #pragma unroll
                     for (int z = 0; z < 4; z++) c[j][z] += t[z];
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < TCG_T8; j++) {
+        red[warp][j][g][2 * q] = c[j][0], red[warp][j][g][2 * q + 1] = c[j][1];
+        red[warp][j][g + 8][2 * q] = c[j][2], red[warp][j][g + 8][2 * q + 1] = c[j][3];
+    }
+    __syncthreads();
+    for (int e = threadIdx.x; e < nt * 128; e += 256) {
+        int j = e / 128, r = (e / 8) % 16, t = e % 8, tok = (t0 + j) * 8 + t, rw = rt * 16 + r;
+        if (tok >= n || rw >= M) continue;
+        float sum = 0.f;
+#pragma unroll
+        for (int wv = 0; wv < 8; wv++) sum += red[wv][j][r][t];
+        float* o = y + (size_t)tok * M + rw;
+        *o = add ? *o + sum : sum;
+    }
+}
+
+// tcg_mm for a Q8_0 matrix (Q8B blocks): a warp's K slice in 32-wide blocks, a block's two 16-wide products in a
+// fresh accumulator, times the rows' scales into the sums
+__device__ __forceinline__ uint4 q8_frag_h(const uint4& v, int t) {
+    uint32_t w0 = t ? v.z : v.x, w1 = t ? v.w : v.y;
+    auto h2 = [](uint32_t w, int sh) { return pack_h2((float)(int8_t)(w >> sh), (float)(int8_t)(w >> (sh + 8))); };
+    return make_uint4(h2(w0, 0), h2(w0, 16), h2(w1, 0), h2(w1, 16));
+}
+#define TCQ_NB 2
+extern "C" __global__ void __launch_bounds__(256) tcg_mm_q8(const uint2* xp, const uint8_t* P, float* y, int n, int M,
+                                                            int K, int add) {
+    __shared__ float red[8][TCG_T8][16][8];
+    int rt = blockIdx.x, warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane >> 2, q = lane & 3;
+    int NKT = K / 16, NKB = K / 32, t0 = blockIdx.y * TCG_T8, nt = min(TCG_T8, (n + 7) / 8 - t0);
+    int kper = (NKB + 7) / 8, ka = warp * kper, kb = min(NKB, ka + kper);
+    float c[TCG_T8][4];
+#pragma unroll
+    for (int j = 0; j < TCG_T8; j++) c[j][0] = c[j][1] = c[j][2] = c[j][3] = 0.f;
+    const uint8_t* pr = P + (size_t)rt * NKB * Q8B;
+    const uint2* xt = xp + (size_t)t0 * NKT * 32 + lane;
+    for (int k0 = ka; k0 < kb; k0 += TCQ_NB) {
+        uint4 w[TCQ_NB];
+        float sc[TCQ_NB][2];
+        uint2 b[TCQ_NB][2][TCG_T8];
+#pragma unroll
+        for (int i = 0; i < TCQ_NB; i++) {
+            const uint8_t* blk = pr + (size_t)(k0 + i) * Q8B;
+            bool ok = k0 + i < kb;
+            w[i] = ok ? __ldg((const uint4*)blk + lane) : make_uint4(0, 0, 0, 0);
+            sc[i][0] = ok ? __half2float(((const __half*)(blk + 512))[g]) : 0.f;
+            sc[i][1] = ok ? __half2float(((const __half*)(blk + 512))[g + 8]) : 0.f;
+        }
+#pragma unroll
+        for (int i = 0; i < TCQ_NB; i++)
+#pragma unroll
+            for (int t = 0; t < 2; t++)
+#pragma unroll
+                for (int j = 0; j < TCG_T8; j++)
+                    b[i][t][j] = j < nt && k0 + i < kb ? __ldg(xt + ((size_t)j * NKT + 2 * (k0 + i) + t) * 32)
+                                                       : make_uint2(0, 0);
+#pragma unroll
+        for (int i = 0; i < TCQ_NB; i++) {
+            uint4 a0 = q8_frag_h(w[i], 0), a1 = q8_frag_h(w[i], 1);
+#pragma unroll
+            for (int j = 0; j < TCG_T8; j++) {
+                if (j < nt) {
+                    float t[4] = {0.f, 0.f, 0.f, 0.f};
+                    mma_f16(t, a0, b[i][0][j].x, b[i][0][j].y);
+                    mma_f16(t, a1, b[i][1][j].x, b[i][1][j].y);
+                    c[j][0] += t[0] * sc[i][0], c[j][1] += t[1] * sc[i][0];
+                    c[j][2] += t[2] * sc[i][1], c[j][3] += t[3] * sc[i][1];
                 }
             }
         }

@@ -25,6 +25,9 @@ Q27=/opt/qwen38/models/Qwen3.8-27B-W4A16-AutoRound
 W4A16=RedHatAI/Qwen3.5-4B-quantized.w4a16
 LORA=$QREF/lora-adapter               # the LoRA references' adapter (rank 16, every linear layer, random B)
 INK=/data/models/Inkling-2-Mini       # Inkling 2 Mini (VM)
+# the same with Unsloth's UD-Q4_K_XL GGUF beside the vendor's config, tokenizer and drafter (symlinks)
+INKG=/data/models/Inkling-2-Mini-GGUF
+INKG_FILE=$HOME/maya-inkling-mini/models/Inkling-2-Mini-UD-Q4_K_XL.gguf
 IREF=$HOME/qref/inkling                # its references (VM)
 # Transformers with inkling2_loop (PR #51050 until a release has it)
 INK_PY=${INKLING_PY:-/data/inkling-ref/.venv/bin/python}
@@ -51,6 +54,7 @@ make_ref() {
         $QREF/lora-ref.safetensors) echo "$PY tools/make_reference_lora.py Qwen/Qwen3.5-4B $FJ/dev.jsonl $1 $LORA" ;;
         # float32 from the checkpoint's packed experts (dequantized per routed expert as Transformers does on load)
         $IREF/reference.safetensors) echo "$INK_PY tools/make_reference_inkling.py $INK $FJ/dev.jsonl $1" ;;
+        $IREF/reference-gguf.safetensors) echo "$INK_PY tools/make_reference_inkling.py $INK $FJ/dev.jsonl $1 --gguf=$INKG_FILE" ;;
         $VREF/train-grads-27b-4l.safetensors) echo "$PY tools/make_train_reference.py grads $Q27 $FJ $1 3 4 --weights=$Q27" ;;
         *) echo "no recipe for $1" ;;
     esac
@@ -274,6 +278,11 @@ area() {
             kl_logits "Inkling 2 Mini" "$IREF/reference.safetensors" 0.3 --model=$INK
             kl_logits "Inkling 2 Mini, chunks of 7" "$IREF/reference.safetensors" 0.3 7 --model=$INK
             kl_logits "Inkling 2 Mini, chunks of 64" "$IREF/reference.safetensors" 0.3 64 --model=$INK
+            # the GGUF (Q8_0 dense weights, embedding and the experts of layers 20-23) vs. Transformers on its values
+            kl_logits "Inkling 2 Mini GGUF" "$IREF/reference-gguf.safetensors" 0.3 --model=$INKG
+            kl_logits "Inkling 2 Mini GGUF, chunks of 7" "$IREF/reference-gguf.safetensors" 0.3 7 --model=$INKG
+            kl_logits "Inkling 2 Mini GGUF, chunks of 64" "$IREF/reference-gguf.safetensors" 0.3 64 --model=$INKG
+            speccheck --model=$INKG
             # the DSpark drafter's drafts (1 to 7 a step) give the tokens of one token per step
             speccheck --model=$INK
             # a slot saved and loaded into another continues identically (the sliding rings past their wrap at 1,536)
