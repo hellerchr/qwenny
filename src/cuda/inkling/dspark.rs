@@ -12,8 +12,9 @@ use std::{path::Path, sync::Arc};
 pub const DRAFTS: usize = 7;
 /// Drafts a step by default (--drafts) and the chain probability a draft needs (cum): the best of those measured on
 /// the 3090 with tools/decode_bench.py greedy, the GGUF (cum 0.2 / 0.35 / 0.5 / 0.65 / 0.8: geomean 174 / 181 / 184 /
-/// 184 / 182 tok/s, code 188 / 193 / 197 / 200 / 205): a verified draft costs its experts' reads (~1 ms a token)
-pub const DEFAULT_DRAFTS: usize = 6;
+/// 184 / 182 tok/s, code 188 / 193 / 197 / 200 / 205): a verified draft costs its experts' reads (~1 ms a token).
+/// 7 drafts at most (the cut decides): two streams 213 -> 240 tok/s against 6, one stream the same
+pub const DEFAULT_DRAFTS: usize = 7;
 const CUM: f32 = 0.65;
 const BLOCK: usize = 8;
 const FF: usize = 9216;
