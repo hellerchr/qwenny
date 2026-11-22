@@ -785,7 +785,9 @@ pub fn samplecheck(opts: &Opts, dir: &str) -> Result<()> {
     // sampled drafts (the draft layer's): drawn on the GPU from its distribution q under the row's sampling, then
     // accepted with min(1, p / q) or resampled from max(0, p - q): the GPU's tokens must be the host reference's
     // (sample::sample_row_q, whose output follows p: the unit test) for the q the GPU kept, draw for draw
-    if m.has_draft() {
+    // (a draft layer that drafts greedily, as Inkling's DSpark, has no sampled drafts: its drafts are taken when the
+    // row's own draw equals them, which the draws above check)
+    if m.has_draft() && m.samples_drafts() {
         let h = &hist[0];
         let n = h.len();
         let (mut same, mut total, mut acc) = (0, 0, 0);
@@ -853,7 +855,7 @@ pub fn samplecheck(opts: &Opts, dir: &str) -> Result<()> {
         }
         disagree += total - same;
     } else {
-        println!("no draft layer: no sampled drafts to check");
+        println!("no sampled drafts to check (no draft layer, or one that drafts greedily)");
     }
     // with a draft: the accept-or-resample result must follow the same distribution as plain sampling
     m.run(&both, &rows)?;
