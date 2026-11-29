@@ -519,6 +519,12 @@ impl Sched {
             let starts = self.chat.turn_starts(&job.prompt);
             snap_at.extend(starts.get(1).filter(|&&p| p >= SNAP_FROM));
             snap_at.extend(starts.last().filter(|&&p| p > 0));
+            // Inkling's prompt ends with its last message (the model writes its reply's header itself): the reply's
+            // turn begins at the prompt's end, and the next turn renders that reply differently (no think block), so
+            // without a state there it would resume at the last message's start and read that message again
+            if self.chat.inkling {
+                snap_at.push(job.prompt.len());
+            }
             snap_at.sort_unstable();
             snap_at.dedup();
             snap_at.retain(|&p| p > at);
