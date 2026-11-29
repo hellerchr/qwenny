@@ -688,7 +688,7 @@ fn k_split(tiles: usize, cols: usize) -> usize {
         .into_iter()
         .find(|&k| tiles * k >= KS_WARPS || k * 2 > kt)
         .unwrap_or(32)
-        .max(if cols >= 3072 { 8 } else { 4 })
+        .max(if cols >= 3072 { 16 } else { 4 })
         .min(kt.next_power_of_two().max(4))
 }
 

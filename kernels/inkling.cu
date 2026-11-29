@@ -1411,10 +1411,13 @@ __device__ __forceinline__ void exp_rows_v(const uint8_t* __restrict__ w, const 
 #pragma unroll
         for (int t = 0; t < NT; t++) acc[j][t] = 0.f;
     constexpr int NB = K / 16, NV = 2 * NB, IT = (NV + 31) / 32;
-#pragma unroll 1
+    // the down products' short rows (K = FF: 5 passes) unrolled, their loads issued ahead (item_down 360 -> 467 GB/s
+    // in a lab of 3 tokens); the up products' 9 passes stay rolled (unrolled they lose occupancy)
+    constexpr int UNR = K == FF ? IT : 1;
+#pragma unroll UNR
     for (int it = 0; it < IT; it++) {
         int q = lane + 32 * it;
-        if (q >= NV) break;
+        if (q >= NV) continue;
         int ph = q >= NB, b = q - ph * NB;
         float xr[NT][16];
 #pragma unroll

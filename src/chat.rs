@@ -315,6 +315,16 @@ impl Chat {
         self.tok.decode(ids, false).unwrap_or_default()
     }
 
+    /// Every token decoded and its text encoded again, once: loading a model (its file read, the host cache pinned)
+    /// pushes the tokenizer's tables to swap, and a reply then faults them back a page at a time, each fault holding
+    /// the step loop for milliseconds while the GPU waits (on the 3090 VM ~4,400 faults in a decode_bench run)
+    pub fn warm(&self) {
+        let ids: Vec<u32> = (0..self.tok.get_vocab_size(true) as u32).collect();
+        for c in ids.chunks(256) {
+            let _ = self.tok.encode(self.decode(c), false);
+        }
+    }
+
     /// `qwenny chatcheck`: render and tokenize the conversations of a reference from `tools/make_tokref.py` and compare
     /// text and token ids with Transformers'. Returns whether every case is identical.
     pub fn check(&self, reference: &Path) -> Result<bool> {

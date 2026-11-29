@@ -15,7 +15,7 @@ pub const DRAFTS: usize = 7;
 /// 184 / 182 tok/s, code 188 / 193 / 197 / 200 / 205): a verified draft costs its experts' reads (~1 ms a token).
 /// 7 drafts at most (the cut decides): two streams 213 -> 240 tok/s against 6, one stream the same
 pub const DEFAULT_DRAFTS: usize = 7;
-const CUM: f32 = 0.65;
+const CUM: f32 = 0.8;
 const BLOCK: usize = 8;
 const FF: usize = 9216;
 const R: usize = 256;

@@ -312,6 +312,7 @@ fn engine(
     spec: usize,
     mtp: usize,
 ) {
+    chat.warm();
     let free = (0..m.slots() as u32).rev().collect();
     let mut e = Sched {
         m,
