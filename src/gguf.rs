@@ -1,5 +1,6 @@
 //! GGUF files (llama.cpp's format, version 3): the metadata and the tensor table, the data memory-mapped as stored.
-//! Dims are fastest first, as GGUF has them: a matrix [rows][cols] is dims (cols, rows).
+//! Dims are fastest first, as GGUF has them: a matrix [rows][cols] is dims (cols, rows). A model split over files
+//! (name-00001-of-0000N.gguf) opens as one from its first file.
 
 use anyhow::{Context, Result, bail, ensure};
 use memmap2::Mmap;
@@ -7,8 +8,9 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
-/// The ggml tensor types the engine reads
+/// The ggml tensor types the engine reads (named as ggml names them)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(non_camel_case_types)]
 pub enum Ty {
     F32,
     F16,
@@ -18,7 +20,16 @@ pub enum Ty {
     /// 36 bytes a block of 64: 4 E4M3 scales (one a 16), then 4 x 8 bytes of E2M1 pairs (16 values: byte j's low
     /// nibble value j, its high nibble value j + 8)
     NVFP4,
+    /// 144 bytes a block of 256: f16 d, f16 dmin, 12 bytes of 6-bit scales and mins of the 8 sub-blocks, 128 bytes of
+    /// 4-bit codes (kernels/qwen4.cu)
+    Q4_K,
+    /// 18 bytes a block of 32: an f16 scale, 16 bytes of 4-bit indices into IQ4NL_VALUES (byte j: value j in the
+    /// low nibble, value j + 16 in the high one)
+    IQ4_NL,
 }
+
+/// IQ4_NL's code book (ggml's kvalues_iq4nl)
+pub const IQ4NL_VALUES: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
 
 impl Ty {
     fn of(code: u32) -> Result<Self> {
@@ -26,6 +37,8 @@ impl Ty {
             0 => Ty::F32,
             1 => Ty::F16,
             8 => Ty::Q8_0,
+            12 => Ty::Q4_K,
+            20 => Ty::IQ4_NL,
             30 => Ty::BF16,
             40 => Ty::NVFP4,
             _ => bail!("ggml type {code} is not supported"),
@@ -39,11 +52,14 @@ impl Ty {
             Ty::F16 | Ty::BF16 => (1, 2),
             Ty::Q8_0 => (32, 34),
             Ty::NVFP4 => (64, 36),
+            Ty::Q4_K => (256, 144),
+            Ty::IQ4_NL => (32, 18),
         }
     }
 }
 
-/// A metadata value (arrays only as their length and element type: the tokenizer's are not read from here)
+/// A metadata value (arrays of integers as their values; other arrays only as their length and element type: the
+/// tokenizer's are not read from here)
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
     Int(i64),
@@ -51,6 +67,7 @@ pub enum Value {
     Bool(bool),
     Str(String),
     Array(u32, u64),
+    Ints(Vec<i64>),
 }
 
 pub struct Tensor {
@@ -58,10 +75,12 @@ pub struct Tensor {
     pub dims: Vec<usize>,
     offset: usize,
     bytes: usize,
+    /// the file of a split model holding it
+    file: usize,
 }
 
 pub struct Gguf {
-    mmap: Mmap,
+    mmap: Vec<Mmap>,
     /// the metadata (arrays as their type and length)
     #[allow(dead_code)]
     pub meta: HashMap<String, Value>,
@@ -116,6 +135,11 @@ impl Rd<'_> {
                     for _ in 0..n {
                         self.str()?;
                     }
+                } else if matches!(et, 0..=5 | 10 | 11) {
+                    return Ok(Value::Ints((0..n).map(|_| self.value(et).map(|v| match v {
+                        Value::Int(i) => i,
+                        _ => 0,
+                    })).collect::<Result<_>>()?));
                 } else {
                     self.take(n as usize * size(et)?)?;
                 }
@@ -131,10 +155,37 @@ impl Rd<'_> {
 
 impl Gguf {
     pub fn open(path: &Path) -> Result<Self> {
-        let file = fs::File::open(path).with_context(|| path.display().to_string())?;
-        let mmap = unsafe { Mmap::map(&file)? };
-        let (meta, tensors) = Self::parse(&mmap).with_context(|| path.display().to_string())?;
-        Ok(Gguf { mmap, meta, tensors })
+        let paths = split_files(path)?;
+        let (mut mmaps, mut meta, mut tensors) = (Vec::new(), HashMap::new(), HashMap::new());
+        for (i, p) in paths.iter().enumerate() {
+            let file = fs::File::open(p).with_context(|| p.display().to_string())?;
+            let mmap = unsafe { Mmap::map(&file)? };
+            let (m, t) = Self::parse(&mmap).with_context(|| p.display().to_string())?;
+            if i == 0 {
+                meta = m;
+            }
+            for (name, mut tensor) in t {
+                tensor.file = i;
+                tensors.insert(name, tensor);
+            }
+            mmaps.push(mmap);
+        }
+        Ok(Gguf { mmap: mmaps, meta, tensors })
+    }
+
+    /// An integer metadata value, or an integer array's values
+    pub fn ints(&self, key: &str) -> Result<Vec<i64>> {
+        match self.meta.get(key) {
+            Some(Value::Int(i)) => Ok(vec![*i]),
+            Some(Value::Ints(v)) => Ok(v.clone()),
+            other => bail!("GGUF key {key}: {other:?}, expected integers"),
+        }
+    }
+
+    /// The memory map of a tensor's file and the tensor's byte range in it (to advise the kernel on access)
+    pub fn span(&self, name: &str) -> Result<(&Mmap, usize, usize)> {
+        let t = self.tensors.get(name).with_context(|| format!("no tensor {name} in the GGUF file"))?;
+        Ok((&self.mmap[t.file], t.offset, t.bytes))
     }
 
     fn parse(b: &[u8]) -> Result<(HashMap<String, Value>, HashMap<String, Tensor>)> {
@@ -163,7 +214,7 @@ impl Gguf {
             let n: usize = dims.iter().product();
             let (per, bytes) = ty.block();
             ensure!(n.is_multiple_of(per), "{name}: {n} values, not whole blocks of {per}");
-            list.push((name, Tensor { ty, dims, offset, bytes: n / per * bytes }));
+            list.push((name, Tensor { ty, dims, offset, bytes: n / per * bytes, file: 0 }));
         }
         let data = r.at.div_ceil(align) * align;
         let mut tensors = HashMap::new();
@@ -178,12 +229,27 @@ impl Gguf {
     /// A tensor's type, dims and bytes as stored
     pub fn get(&self, name: &str) -> Result<(Ty, &[usize], &[u8])> {
         let t = self.tensors.get(name).with_context(|| format!("no tensor {name} in the GGUF file"))?;
-        Ok((t.ty, &t.dims, &self.mmap[t.offset..t.offset + t.bytes]))
+        Ok((t.ty, &t.dims, &self.mmap[t.file][t.offset..t.offset + t.bytes]))
     }
 
     pub fn has(&self, name: &str) -> bool {
         self.tensors.contains_key(name)
     }
+}
+
+/// The files of a model split as name-00001-of-0000N.gguf, given its first (any other path: itself alone)
+fn split_files(path: &Path) -> Result<Vec<std::path::PathBuf>> {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    let Some(stem) = name.strip_suffix(".gguf") else { return Ok(vec![path.to_path_buf()]) };
+    let parts: Vec<&str> = stem.rsplitn(4, '-').collect();
+    // [N, "of", 00001, base]
+    if parts.len() != 4 || parts[1] != "of" || parts[2] != "00001" {
+        return Ok(vec![path.to_path_buf()]);
+    }
+    let (count, width) = (parts[0].parse::<usize>().context("split count")?, parts[0].len());
+    Ok((1..=count)
+        .map(|i| path.with_file_name(format!("{}-{i:0width$}-of-{}.gguf", parts[3], parts[0])))
+        .collect())
 }
 
 /// E2M1 code to value (as the kernels' fp4x2)

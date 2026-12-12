@@ -61,6 +61,7 @@ fn main() {
     println!("cargo:rustc-cfg=has_cuda");
     println!("cargo:rerun-if-changed=kernels");
     ptx("kernels/inkling.cu", "inkling.ptx", &[]);
+    ptx("kernels/qwen4.cu", "qwen4.ptx", &[]);
     for (size, model) in [("4b", &[][..]), ("27b", &["-DQWEN_27B"]), ("9b", &["-DQWEN_9B"])] {
         ptx("kernels/qwen.cu", &format!("qwen{size}.ptx"), model);
         for (act, activations) in [("bf16", &[][..]), ("f32", &["-DACT_F32"]), ("f16", &["-DACT_F16"])] {

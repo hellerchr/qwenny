@@ -5,4 +5,5 @@ pub mod core;
 pub mod inkling;
 pub mod learn;
 pub mod qwen;
+pub mod qwen4;
 pub mod vmm;

@@ -32,6 +32,16 @@
 #define SLOT_BANK (KEEP * REP)
 #define SLOT_RING (2 * SLOT_STATE + 2 * SLOT_BANK)
 #define CVW (LQKV + 2 * LV_HEADS)  // delta_conv output row: q, k, v, exp(g), beta
+// the output gate of the gated norm: SiLU (Qwen3.5) unless the including file defines it (Qwen4: sigmoid)
+#ifndef DELTA_GATE
+#define DELTA_GATE(z) silu(z)
+#endif
+// the key head of value head h, and whether h writes its key head's k into the replay bank (one of them does): value
+// heads grouped by key head (HF's order) unless the including file defines them (llama.cpp's GGUFs: tiled, h % LK_HEADS)
+#ifndef DELTA_KHEAD
+#define DELTA_KHEAD(h) ((h) / (LV_HEADS / LK_HEADS))
+#define DELTA_KWRITER(h) ((h) % 2 == 0)
+#endif
 
 static_assert(LKD == 128 && LVD == 128, "the thread layouts assume 128-dim heads");
 static_assert(CR >= KEEP + CONV_K - 1 && (CR & (CR - 1)) == 0, "conv ring");
@@ -173,7 +183,7 @@ extern "C" __global__ void __launch_bounds__(NT) delta_rule(
     const float* p, int splits, int n, const float* cv, float* mem, long long sst, const int* meta, float* out,
     const int* seg_start, const int* seg_len, const int* seg_slot, const int* seg_pos0) {
     __shared__ __align__(16) Round sm[2];
-    int slice = blockIdx.x, h = blockIdx.y, sg = blockIdx.z, kh = h / (LV_HEADS / LK_HEADS);
+    int slice = blockIdx.x, h = blockIdx.y, sg = blockIdx.z, kh = DELTA_KHEAD(h);
     int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, rg = lane % LPC;
     int lc = warp * (32 / LPC) + lane / LPC, col = slice * CPB + lc;
     int t0 = seg_start[sg], len = seg_len[sg], slot = seg_slot[sg], p0 = seg_pos0[sg];
@@ -249,7 +259,7 @@ extern "C" __global__ void __launch_bounds__(NT) delta_rule(
         // the delta rule inputs of the tokens from the new checkpoint on, for a later restart
         for (int tk = max(0, pl.ck - (p0 + c0)); tk < m; tk++) {
             float* e = entry(pl.cbuf, p0 + c0 + tk);
-            if (slice == 0 && h % 2 == 0 && tid < LKD / 4) *(float4*)(e + kh * LKD + tid * 4) = ld4(&R.k[tk][tid * 4]);
+            if (slice == 0 && DELTA_KWRITER(h) && tid < LKD / 4) *(float4*)(e + kh * LKD + tid * 4) = ld4(&R.k[tk][tid * 4]);
             if (tid < CPB) e[LK_HEADS * LKD + h * LVD + slice * CPB + tid] = R.v[tk][tid];
             if (slice == 0 && tid == 0) {
                 e[LK_HEADS * LKD + LV_HEADS * LVD + h] = R.e[tk];
@@ -299,10 +309,10 @@ extern "C" __global__ void __launch_bounds__(NORM_HEADS * 32) delta_norm(
     size_t o = (size_t)t * MIX + h * LVD + lane * 4;
     float4 v = ld4(out + o), z = part_sum4(p, splits, n, t, LQKV + h * LVD + lane * 4), w = ld4(nw + lane * 4);
     float r = rsqrtf(warp_sum(v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w) / LVD + EPS);
-    st_x(y + o, w.x * (v.x * r) * silu(z.x));
-    st_x(y + o + 1, w.y * (v.y * r) * silu(z.y));
-    st_x(y + o + 2, w.z * (v.z * r) * silu(z.z));
-    st_x(y + o + 3, w.w * (v.w * r) * silu(z.w));
+    st_x(y + o, w.x * (v.x * r) * DELTA_GATE(z.x));
+    st_x(y + o + 1, w.y * (v.y * r) * DELTA_GATE(z.y));
+    st_x(y + o + 2, w.z * (v.z * r) * DELTA_GATE(z.z));
+    st_x(y + o + 3, w.w * (v.w * r) * DELTA_GATE(z.w));
     if (t == 0 && blockIdx.y == 0) {
         for (int s = threadIdx.x; s < segs; s += blockDim.x) {
             int slot = seg_slot[s], p0 = seg_pos0[s], len = seg_len[s];

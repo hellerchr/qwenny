@@ -54,6 +54,8 @@ pub enum Family {
     Qwen,
     /// Inkling 2 Mini (model_type inkling2_loop): CUDA only, inference only, text only
     Inkling,
+    /// Qwen4-35B-A3B (model_type qwen4_moe) from llama.cpp's GGUF files: CUDA only, inference only, text only
+    Qwen4,
 }
 
 /// Inkling 2 Mini's layer visits: 24 layers, 6-17 three times (its residual "layers" for capture and abliteration)
@@ -66,9 +68,10 @@ pub fn family(dir: &Path) -> Result<Family> {
     match config["model_type"].as_str() {
         Some("qwen3_5") => Ok(Family::Qwen),
         Some("inkling2_loop") => Ok(Family::Inkling),
+        Some("qwen4_moe") => Ok(Family::Qwen4),
         other => bail!(
-            "{}: a {} model; this engine runs Qwen3.5 / Qwen3.8 (model_type qwen3_5, e.g. Qwen/Qwen3.5-4B) and \
-             Inkling 2 Mini (inkling2_loop)",
+            "{}: a {} model; this engine runs Qwen3.5 / Qwen3.8 (model_type qwen3_5, e.g. Qwen/Qwen3.5-4B), \
+             Inkling 2 Mini (inkling2_loop) and Qwen4-35B-A3B (qwen4_moe, llama.cpp's GGUF)",
             dir.display(),
             other.unwrap_or("?")
         ),
@@ -90,6 +93,14 @@ pub fn load(
     int8: bool,
     adapter: Option<&Adapter>,
 ) -> Result<Box<dyn Engine>> {
+    if family(dir)? == Family::Qwen4 {
+        ensure!(backend() == Backend::Cuda, "Qwen4 runs on the CUDA backend only");
+        ensure!(adapter.is_none(), "Qwen4: no LoRA adapters");
+        #[cfg(has_cuda)]
+        return Ok(Box::new(crate::cuda::qwen4::Model::load(dir, max_ctx, slots)?));
+        #[cfg(not(has_cuda))]
+        bail!("no cuda backend in this build");
+    }
     if family(dir)? == Family::Inkling {
         ensure!(backend() == Backend::Cuda, "Inkling 2 Mini runs on the CUDA backend only");
         #[cfg(has_cuda)]
@@ -309,6 +320,7 @@ mod tests {
         };
         assert!(with("qwen3_5").is_ok());
         assert!(with("inkling2_loop").is_ok());
+        assert!(with("qwen4_moe").is_ok());
         assert!(with("llama").unwrap_err().to_string().contains("a llama model"));
         std::fs::remove_dir_all(&dir).unwrap();
     }

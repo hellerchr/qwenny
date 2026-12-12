@@ -853,15 +853,15 @@ pub struct Model {
 
 /// Kernel times per step size (QWENNY_PROF): launches of the step being timed, then the totals per (step kind, kernel)
 #[derive(Default)]
-struct Prof {
-    pending: RefCell<Vec<(String, cudarc::driver::CudaEvent, cudarc::driver::CudaEvent)>>,
+pub(crate) struct Prof {
+    pub(crate) pending: RefCell<Vec<(String, cudarc::driver::CudaEvent, cudarc::driver::CudaEvent)>>,
     totals: RefCell<HashMap<(String, String), (f64, usize)>>,
     steps: RefCell<HashMap<String, usize>>,
 }
 
 impl Prof {
     /// The pending launches' times, as one step of `kind`
-    fn collect(&self, s: &CudaStream, kind: String) -> Result<()> {
+    pub(crate) fn collect(&self, s: &CudaStream, kind: String) -> Result<()> {
         s.synchronize()?;
         let mut t = self.totals.borrow_mut();
         for (name, a, b) in self.pending.borrow_mut().drain(..) {
@@ -878,7 +878,7 @@ impl Prof {
         Ok(())
     }
 
-    fn report(&self) {
+    pub(crate) fn report(&self) {
         let (t, steps) = (self.totals.borrow(), self.steps.borrow());
         let mut kinds: Vec<&String> = steps.keys().collect();
         kinds.sort();

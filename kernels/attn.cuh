@@ -74,11 +74,31 @@ __device__ __forceinline__ void kv_store(const float* v, bool key, int8_t* kc, i
 // resident. One split: the block finishes its rows (out *= normalized result); else it writes the partials (max, sum,
 // acc) for attn_combine.
 #define MQ 8  // most tokens of a short segment (segments() in attn.rs)
+#ifdef ATTN_SEL
+// Sparse attention (Qwen4's QSA; ATTN_SEL defined by the including file with SEL_GROUPS, keys per group SEL_G = 4): a
+// query whose complete groups of keys, C = (pos + 1) / 4, are more than SEL_GROUPS sees the groups its row of `sel`
+// (bits per group, `selw` words a step token) sets and the incomplete tail (groups >= C); any other query sees all.
+// The groups g0 .. g0 + 3 a step token t at position pos sees, as 4 bits.
+__device__ __forceinline__ unsigned sel_nibble(const unsigned* sel, int selw, int t, int pos, int g0) {
+    int C = (pos + 1) / 4;
+    if (sel == nullptr || C <= SEL_GROUPS) return 0xF;
+    unsigned b = (sel[(size_t)t * selw + (g0 >> 5)] >> (g0 & 31)) & 0xF;
+#pragma unroll
+    for (int j = 0; j < 4; j++)
+        if (g0 + j >= C) b |= 1u << j;
+    return b;
+}
+#define SEL_ARGS , const unsigned* sel, int selw
+#define SEL_PASS , sel, selw
+#else
+#define SEL_ARGS
+#define SEL_PASS
+#endif
 template <int RT>
 __device__ __forceinline__ void attn_mq_tc(const float* q, const int8_t* kc, const int8_t* vc, const float* ks,
                                            const float* vs, const int* dseg, const int* dtok, const int* tok_slot,
                                            const int* tok_pos, int cap, int z, float* part_ml, float* part_acc,
-                                           float* out) {
+                                           float* out SEL_ARGS) {
     constexpr int NTD = HD / 8;  // n8 dim tiles
     extern __shared__ __align__(16) __half qsh[];  // [RT * 16][SROW]
     int seg = blockIdx.x, g = blockIdx.y, s = blockIdx.z, wt = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -127,7 +147,24 @@ __device__ __forceinline__ void attn_mq_tc(const float* q, const int8_t* kc, con
     const int8_t* vh = vc + cache_head(slot, g, cap);
     const float *ksh = ks + scale_head(slot, g, cap), *vsh = vs + scale_head(slot, g, cap);
     const __half* qa = qsh + (wt * 16 + (lane & 15)) * SROW + (lane >> 4) * 8;
+#ifdef ATTN_SEL
+    // this lane's rows' tokens (-1: none) and positions, for their selections
+    int st_[2], sp_[2];
+#pragma unroll
+    for (int h2 = 0; h2 < 2; h2++) {
+        int tok = (wt * 16 + r + 8 * h2) / GROUP;
+        st_[h2] = tok < nt ? dtok[first + tok] : -1;
+        sp_[h2] = st_[h2] >= 0 ? tok_pos[st_[h2]] : 0;
+    }
+#endif
     for (int kb = kbeg; kb < ke; kb += 16) {
+#ifdef ATTN_SEL
+        // the 4 groups of these 16 keys each row sees; none for any row of the warp: the next 16
+        unsigned nib[2];
+#pragma unroll
+        for (int h2 = 0; h2 < 2; h2++) nib[h2] = st_[h2] >= 0 ? sel_nibble(sel, selw, st_[h2], sp_[h2], kb / 4) : 0u;
+        if (!__any_sync(0xffffffff, (nib[0] | nib[1]) != 0)) continue;
+#endif
         // K fragments (keys kb + 8 n + r), V words (32 lanes: contiguous 128-byte runs), scales
         uint4 kf[2][HD / 64];
 #pragma unroll
@@ -180,7 +217,12 @@ __device__ __forceinline__ void attn_mq_tc(const float* q, const int8_t* kc, con
 #pragma unroll
                 for (int e = 0; e < 2; e++) {
                     int k = kb + 8 * n + 2 * t4 + e;
-                    v[n][e] = k < lim[h2] ? (sacc[n][2 * h2 + e] - qoff[h2]) * ksc[n][e] : -INFINITY;
+#ifdef ATTN_SEL
+                    bool seen = k < lim[h2] && (nib[h2] >> ((8 * n + 2 * t4 + e) / 4) & 1);
+#else
+                    bool seen = k < lim[h2];
+#endif
+                    v[n][e] = seen ? (sacc[n][2 * h2 + e] - qoff[h2]) * ksc[n][e] : -INFINITY;
                     mx = fmaxf(mx, v[n][e]);
                 }
             mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 1));
@@ -256,13 +298,16 @@ __device__ __forceinline__ void attn_mq_tc(const float* q, const int8_t* kc, con
     extern "C" __global__ void __launch_bounds__(32 * RT)                                                               \
         NAME(const float* q, const int8_t* kc, const int8_t* vc, const float* ks, const float* vs, const int* dseg,   \
              const int* dtok, const int* tok_slot, const int* tok_pos, int cap, int z, float* part_ml,                \
-             float* part_acc, float* out) {                                                                            \
-        attn_mq_tc<RT>(q, kc, vc, ks, vs, dseg, dtok, tok_slot, tok_pos, cap, z, part_ml, part_acc, out);             \
+             float* part_acc, float* out SEL_ARGS) {                                                                   \
+        attn_mq_tc<RT>(q, kc, vc, ks, vs, dseg, dtok, tok_slot, tok_pos, cap, z, part_ml, part_acc, out SEL_PASS);    \
     }
 ATTN_MQ(attn_mq1, 1)
 ATTN_MQ(attn_mq2, 2)
 ATTN_MQ(attn_mq3, 3)
-static_assert(MQ * GROUP <= 48, "a short segment's rows fit three tiles");
+#if MQ * GROUP > 48
+ATTN_MQ(attn_mq4, 4)
+static_assert(MQ * GROUP <= 64, "a short segment's rows fit four tiles");
+#endif
 
 // Merge the ns key splits of one query row and head (partial results at base, base + 1, ...) into out (HD values,
 // times the gate there); HD threads. Warp 0 turns the splits' maxima into weights (shared), then thread x sums 4 dims
@@ -363,7 +408,7 @@ static_assert(PREFILL_SMEM <= 99 * 1024 && PK % 16 == 0 && PF_TT <= 16, "prefill
 extern "C" __global__ void __launch_bounds__(32 * PF_WARPS)
     attn_prefill(const float* q, const int8_t* kc, const int8_t* vc, const float* ks, const float* vs, const int* ptile,
                  const int* tok_slot, const int* tok_pos, int cap, int z, int kps, float* part_ml,
-                 float* part_acc, float* out) {
+                 float* part_acc, float* out SEL_ARGS) {
     extern __shared__ __align__(16) __half smem[];
     int tile = gridDim.x - 1 - blockIdx.x;  // the later tiles (more keys) first
     int t0 = ptile[2 * tile], len = ptile[2 * tile + 1], g = blockIdx.y, s = blockIdx.z;
@@ -420,6 +465,21 @@ extern "C" __global__ void __launch_bounds__(32 * PF_WARPS)
         int row = warp * 16 + r + 8 * h2, tok = row / GROUP;
         lim[h2] = tok < len && row < PF_TT * GROUP ? min(kend, p0 + tok + 1) : 0;
     }
+#ifdef ATTN_SEL
+    // rows of sparse queries (more than SEL_GROUPS complete groups) test each key's group against their selection
+    bool sparse = false;
+    const unsigned* srow[2];
+    int sC[2];
+#pragma unroll
+    for (int h2 = 0; h2 < 2; h2++) {
+        int row = warp * 16 + r + 8 * h2, tok = row / GROUP;
+        bool ok = sel != nullptr && tok < len && row < PF_TT * GROUP && (p0 + tok + 1) / 4 > SEL_GROUPS;
+        srow[h2] = ok ? sel + (size_t)(t0 + tok) * selw : nullptr;
+        sC[h2] = (p0 + tok + 1) / 4;
+        sparse |= ok;
+    }
+    sparse = __any_sync(0xffffffff, sparse);
+#endif
     const __half* qa = Qw + (lane & 15) * SROW + (lane >> 4) * 8;
     for (int it = 0; it < nst; it++) {
         int k0 = kbeg + PK * it;
@@ -470,7 +530,14 @@ extern "C" __global__ void __launch_bounds__(32 * PF_WARPS)
                     for (int e = 0; e < 2; e++) {
                         int k = k0 + 8 * n + 2 * t4 + e;
                         float x = (sacc[n][2 * h2 + e] - qoff[h2]) * (e ? ksc[n].y : ksc[n].x);
+#ifdef ATTN_SEL
+                        bool seen = FULL || k < lim[h2];
+                        if (!FULL && srow[h2] != nullptr && k / 4 < sC[h2])
+                            seen = seen && (srow[h2][k >> 7] >> ((k >> 2) & 31) & 1);
+                        v[n][e] = seen ? x : -INFINITY;
+#else
                         v[n][e] = FULL || k < lim[h2] ? x : -INFINITY;
+#endif
                         mx = fmaxf(mx, v[n][e]);
                     }
                 mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 1));
@@ -499,7 +566,11 @@ extern "C" __global__ void __launch_bounds__(32 * PF_WARPS)
                 }
             }
         };
+#ifdef ATTN_SEL
+        if (!sparse && k0 + PK <= min(p0 + 1, kend)) softmax(std::true_type{});
+#else
         if (k0 + PK <= min(p0 + 1, kend)) softmax(std::true_type{});
+#endif
         else softmax(std::false_type{});
         // O += P V, 16 keys (one value block) per k16 step
 #pragma unroll

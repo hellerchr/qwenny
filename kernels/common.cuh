@@ -7,8 +7,14 @@
 __device__ __forceinline__ float silu(float x) { return x / (1.f + __expf(-x)); }
 
 // The matrix products' input type: they round it to f16 anyway, so its producer writes f16 and it is staged with cp.async
+// (XIN_F32: f32, for a model whose products take f32 inputs: kernels/qwen4.cu)
+#ifdef XIN_F32
+#define XIN float
+__device__ __forceinline__ void st_x(XIN* p, float v) { *p = v; }
+#else
 #define XIN __half
 __device__ __forceinline__ void st_x(XIN* p, float v) { *p = __float2half_rn(v); }
+#endif
 
 // Asynchronous copies global -> shared (cp.async; wait with cp.async.wait_group). !ok: zero-fill the 16 bytes.
 __device__ __forceinline__ void cp_async16(void* dst, const void* src, bool ok = true) {

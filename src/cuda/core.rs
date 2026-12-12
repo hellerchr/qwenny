@@ -14,7 +14,7 @@ use cudarc::nvrtc::Ptx;
 use std::{cell::RefCell, collections::HashMap, hash::Hash, sync::Arc};
 
 /// Most tokens in one step (prompt chunks and decode tokens).
-pub const MAX_TOK: usize = 2048;
+pub const MAX_TOK: usize = 1024;
 /// Most rows of logits in one step.
 pub const MAX_OUT: usize = 64;
 /// Sampled drafts' distributions kept per slot: draft indices, tokens each (kernels/sampling.cuh QD, QCAP)
