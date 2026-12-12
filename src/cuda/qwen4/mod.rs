@@ -6,7 +6,7 @@
 //! block (mixer, MoE) a mix: the streams' grouped RMSNorm xn, low-rank gates sigmoid(up(silu(down(xn) / HC))), the
 //! block's input the mean of the gated streams; its output joins each stream s times 2 sigmoid(inject_s / HC) (the
 //! next hc_norm adds it). Mixers: Gated DeltaNet (deltanet.rs) in 3 of every 4 layers, gated attention (attn.rs) in
-//! every 4th. The MoE: 256 experts, top 8 of a softmax renormalized, a shared expert with a sigmoid gate. Layer 1
+//! every 4th. The MoE: 256 experts, top 16 scaled by top-8 mass, a shared expert with a sigmoid gate. Layer 1
 //! first adds the PLE: n-gram hash embeddings (gathered on the host from the GGUF's IQ4_NL table) through a gated
 //! key / value and a dilated causal conv. The final mix is the output norm. The MTP layer drafts from the residual
 //! streams before it.
@@ -45,7 +45,8 @@ const ATTN_IN: usize = 2 * NH * HD + 2 * NKV * HD;
 const MIX: usize = NH * HD;
 pub const VOCAB: usize = 248320;
 const NE: usize = 256;
-const TOPK: usize = 8;
+const TRAIN_TOPK: usize = 8;
+const TOPK: usize = 16;
 const FF: usize = 512;
 const LAYERS: usize = 40;
 /// the layer the PLE joins (0-based), its heads (8 bigram, 8 trigram), their rows' width, the conv's history
@@ -69,7 +70,7 @@ const LK_BLOCKS: usize = 97;
 
 /// The step's (token, expert) pairs in tiles of 8 slots (moe_plan): at most one tile per 8 pairs and one more per expert
 fn max_tiles(n: usize) -> usize {
-    n + (n * TOPK).min(NE)
+    (n * TOPK).div_ceil(8) + (n * TOPK).min(NE)
 }
 /// ... and work items of at most GT8 tiles
 fn max_items(n: usize) -> usize {
@@ -658,7 +659,7 @@ impl Model {
             ("attention.head_count_kv", NKV),
             ("attention.key_length", HD),
             ("expert_count", NE),
-            ("expert_used_count", TOPK),
+            ("expert_used_count", TRAIN_TOPK),
             ("expert_feed_forward_length", FF),
             ("hyper_connection.count", HC),
             ("hyper_connection.low_rank", HC_LR),

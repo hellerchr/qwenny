@@ -2,7 +2,7 @@
 // hyper-connection streams [n][HC][H]. A layer: (layer 1) the n-gram PLE added to the streams; the mixer's
 // hyper-connection mix (the streams' grouped RMSNorm, low-rank sigmoid gates, their mean) into the mixer (Gated
 // DeltaNet with a sigmoid output gate, qwen_deltanet.cuh; every 4th layer gated attention, attn.cuh), whose output is
-// added to each stream times 2 sigmoid(.); the same around the MoE (256 experts, top 8 of a softmax renormalized, a
+// added to each stream times 2 sigmoid(.); the same around the MoE (256 experts, top 16 scaled by top-8 mass, a
 // shared expert with a sigmoid gate). The final mix of the streams is the output norm. Weights as a GGUF stores
 // them: Q8_0 and bf16 dense matrices (qwen4_mm.cuh), Q4_K experts (grp_*_q4k here), f32 router and norms (norms as
 // 1 + w, folded by the converter).
@@ -31,7 +31,8 @@
 #define VOCAB 248320
 #define EPS 1e-6f
 #define NE 256
-#define TOPK 8
+#define TRAIN_TOPK 8
+#define TOPK 16
 #define FF 512               // expert (and shared expert) intermediate size
 #define PLE_K 4              // PLE conv taps
 #define PLE_DIL 3            // ... dilation (the n-gram size)
@@ -268,7 +269,7 @@ extern "C" __global__ void __launch_bounds__(128) router_tile(const float* __res
 }
 
 // The softmax of a token's router logits, its TOPK most probable experts (ties: the lower index) and their
-// probabilities renormalized to sum 1: idx, wt [n][TOPK]. One block of NE threads per token.
+// weights: idx, wt [n][TOPK]. One block of NE threads per token.
 extern "C" __global__ void __launch_bounds__(NE) topk(const float* l, int* idx, float* wt) {
     __shared__ float sh[32];
     __shared__ unsigned long long best[NE / 32];
@@ -308,7 +309,8 @@ extern "C" __global__ void __launch_bounds__(NE) topk(const float* l, int* idx, 
     }
     if (e < TOPK) {
         float s = 0.f;
-        for (int k = 0; k < TOPK; k++) s += selp[k];
+        // Eq. 4 (token alpha): normalizing by mass16 then scaling by mass16/mass8 cancels mass16.
+        for (int k = 0; k < TRAIN_TOPK; k++) s += selp[k];
         idx[t * TOPK + e] = sel[e];
         wt[t * TOPK + e] = selp[e] / s;
     }

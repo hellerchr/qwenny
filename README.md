@@ -18,6 +18,11 @@ with their original names in a dedicated directory alongside the Qwen4-35B-A3B c
 The second shard contains the Q8_0 n-gram table. Keep it on fast local storage: Qwenny memory maps it and reads
 the rows it needs on the host. Do not mix multiple main GGUFs in that directory.
 
+This branch routes each token to 16 experts instead of the checkpoint's 8. Each selected probability is divided
+by the sum of the top 8 probabilities, not the top 16. This implements the [per-token rescaling in Eq. 4](https://github.com/sgl-project/sglang/issues/57122)
+without a second reduction. The shared expert keeps its own gate. This changes model outputs and can reduce
+tokens per second. The GGUF and its metadata stay unchanged.
+
 For speculative decoding put the matching Qwen4 DFlash 2 files `config.json`, `model.safetensors` and
 `draft_vocab_ids.json` in `dflash2/` under the same directory. DFlash uses a reduced Q8 draft head; verification
 uses the full target vocabulary. The embedded NextN prediction block isn't part of the 40-layer target and

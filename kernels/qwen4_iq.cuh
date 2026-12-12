@@ -115,7 +115,7 @@ __device__ __forceinline__ void iq_up(const uint8_t* wg, const uint8_t* wu, cons
 template<int T>
 __device__ __forceinline__ void iq_down(const uint8_t* wd, const float* act, const int* idx, const float* wt,
     const float* sg, const float* sh_out, float* out) {
-    __shared__ float a[8][513];
+    __shared__ float a[8][TOPK * FF / 8 + 1];
     int t = blockIdx.y, lane = threadIdx.x%32, row = blockIdx.x * 16 + 4*(threadIdx.x/32) + lane/8;
     for (int c=threadIdx.x; c<TOPK*FF; c+=128) a[c%8][c/8] = act[t*TOPK*FF+c];
     __syncthreads();
