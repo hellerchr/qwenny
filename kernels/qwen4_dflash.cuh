@@ -99,7 +99,7 @@ __device__ __forceinline__ void df_norm_rope(float& x1, float& x2, const float* 
 }
 
 // The context's keys and values into the rings: kv [n][DF_L][k | v] (2 DF_KVW a layer), each key head normed (the
-// layer's k_norm) and rotated at its position; ring [slot][DF_L][DF_RING][DF_NKV][DF_HD] f16. grid (n, DF_L * 4),
+// layer's k_norm) and rotated at its position; V is position-major, K transposed by half2 for coalesced reads. grid (n, DF_L * 4),
 // 64 threads
 extern "C" __global__ void __launch_bounds__(64) df_ctx_kv(const float* kv, const float* kn, const int* slot,
                                                            const int* pos, __half* rk, __half* rv) {
@@ -108,11 +108,22 @@ extern "C" __global__ void __launch_bounds__(64) df_ctx_kv(const float* kv, cons
     const float* src = kv + (size_t)n * DF_L * 2 * DF_KVW + l * 2 * DF_KVW + hh * DF_HD;
     float x1 = src[d], x2 = src[DF_HD / 2 + d];
     int p = pos[n];
-    size_t at = ((((size_t)slot[n] * DF_L + l) * DF_RING + p % DF_RING) * DF_NKV + hh % DF_NKV) * DF_HD;
-    if (hh < DF_NKV) df_norm_rope(x1, x2, kn + l * DF_HD, p, sh);
-    __half* dst = (hh < DF_NKV ? rk : rv) + at;
-    dst[d] = __float2half_rn(x1);
-    dst[DF_HD / 2 + d] = __float2half_rn(x2);
+    size_t base = ((size_t)slot[n] * DF_L + l) * DF_RING * DF_KVW;
+    int r = p % DF_RING;
+    if (hh < DF_NKV) {
+        df_norm_rope(x1, x2, kn + l * DF_HD, p, sh);
+        // Adjacent lanes hold the two halves of one half2. Store the same pairs the dot product reads.
+        __half2* dst = (__half2*)(rk + base) + (hh * (DF_HD / 2) + d / 2) * DF_RING + r;
+        float y1 = __shfl_xor_sync(0xffffffff, x1, 1), y2 = __shfl_xor_sync(0xffffffff, x2, 1);
+        if (!(d & 1)) {
+            dst[0] = __floats2half2_rn(x1, y1);
+            dst[(DF_HD / 4) * DF_RING] = __floats2half2_rn(x2, y2);
+        }
+    } else {
+        __half* dst = rv + base + r * DF_KVW + (hh - DF_NKV) * DF_HD;
+        dst[d] = __float2half_rn(x1);
+        dst[DF_HD / 2 + d] = __float2half_rn(x2);
+    }
 }
 
 // The block's queries, keys and values from its [q | k | v] product [n][DF_QKV]: queries and keys normed and rotated
@@ -152,7 +163,7 @@ extern "C" __global__ void __launch_bounds__(128) df_attn(const float* q, const 
     int nc = max(start - lo, 0), nk = nc + j + 1;
     qs[t] = q[((size_t)n * DF_NH + h) * DF_HD + t];
     __syncthreads();
-    const __half* ring_k = rk + ((size_t)bslot[b] * DF_L + layer) * DF_RING * DF_KVW + kvh * DF_HD;
+    const __half* ring_k = rk + ((size_t)bslot[b] * DF_L + layer) * DF_RING * DF_KVW + kvh * DF_HD * DF_RING;
     const __half* ring_v = rv + ((size_t)bslot[b] * DF_L + layer) * DF_RING * DF_KVW + kvh * DF_HD;
     const float* blk_k = k + ((size_t)b * DF_BLOCK * DF_NKV + kvh) * DF_HD;
     const float* blk_v = v + ((size_t)b * DF_BLOCK * DF_NKV + kvh) * DF_HD;
@@ -161,9 +172,9 @@ extern "C" __global__ void __launch_bounds__(128) df_attn(const float* q, const 
     for (int i = t; i < nk; i += 128) {
         float s = 0.f;
         if (i < nc) {
-            const __half2* kp = (const __half2*)(ring_k + (size_t)((lo + i) % DF_RING) * DF_KVW);
+            const __half2* kp = (const __half2*)ring_k + (lo + i) % DF_RING;
             for (int d = 0; d < DF_HD / 2; d++) {
-                float2 kk = __half22float2(kp[d]);
+                float2 kk = __half22float2(kp[d * DF_RING]);
                 s += qs[2 * d] * kk.x + qs[2 * d + 1] * kk.y;
             }
         } else {
@@ -187,6 +198,7 @@ extern "C" __global__ void __launch_bounds__(128) df_attn(const float* q, const 
     }
     sum = block_sum(sum, sh);
     float acc = 0.f;
+#pragma unroll 16
     for (int i = 0; i < nc; i++) acc += sc[i] * __half2float(ring_v[(size_t)((lo + i) % DF_RING) * DF_KVW + t]);
     for (int i = nc; i < nk; i++) acc += sc[i] * blk_v[(size_t)(i - nc) * DF_KVW + t];
     out[((size_t)n * DF_NH + h) * DF_HD + t] = acc / sum;

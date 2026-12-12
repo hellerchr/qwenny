@@ -94,7 +94,7 @@ enum A {
 const KERNELS: &[&str] = &[
     "tc_pack", "tc_r1_k4", "tc_r1_k8", "tc_r1_k16", "tc_r1_k32", "tc_r1_k4_t2", "tc_r1_k8_t2", "tc_r1_k16_t2",
     "tcg_pack", "tcg_mm", "tcg_mm_q8", "tcg2_q8", "embed", "moe_dec_up", "moe_dec_down", "hc_norm", "hc_lo", "hc_mix", "ple_gate", "ple_conv",
-    "ple_keep", "router", "topk", "moe_plan", "grp_pack", "grp_up_q4k", "grp_down_q4k", "swiglu", "moe_sum",
+    "ple_keep", "router", "router_tile", "topk", "moe_plan", "grp_pack", "grp_up_q4k", "grp_down_q4k", "swiglu", "moe_sum",
     "gather_rows", "logit_keys", "mtp_in", "bcast_add",
     "df_copy", "df_gather", "df_norm", "df_conv", "df_ctx_kv", "df_qk", "df_attn", "df_swiglu", "df_topk", "df_select",
 ];
@@ -896,7 +896,12 @@ impl Model {
         let b = &self.b;
         let pp = |x: &CudaSlice<i32>| A::P(self.p(x));
         let (x, ni) = (self.p(&b.x), n as i32);
-        self.go("router", (NE / 2, n, 1), 64, &[A::P(x), A::P(self.p(&l.router)), A::P(self.p(&b.rl))])?;
+        let args = [A::P(x), A::P(self.p(&l.router)), A::P(self.p(&b.rl)), A::I(ni)];
+        if n >= 64 {
+            self.go("router_tile", (NE / 16, n.div_ceil(8), 1), 128, &args)?;
+        } else {
+            self.go("router", (NE / 2, n, 1), 64, &args[..3])?;
+        }
         self.go("topk", (n, 1, 1), NE, &[A::P(self.p(&b.rl)), pp(&b.idx), A::P(self.p(&b.wt))])?;
         if n <= dec_moe_max() {
             // small steps: each pair its expert's rows, the sum and the shared expert in the down kernel

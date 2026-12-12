@@ -237,6 +237,36 @@ extern "C" __global__ void __launch_bounds__(256) router(const float* x, const f
     if (lane == 0) l[(size_t)t * NE + e] = s;
 }
 
+// Prompt routing: a warp reuses each float4 across 8 tokens or 4 experts. Keep the decode
+// kernel's lane ownership, float4 expression and reduction order, including for the last tile.
+extern "C" __global__ void __launch_bounds__(128) router_tile(const float* __restrict__ x,
+                                                               const float* __restrict__ w, float* l, int n) {
+    constexpr int T = 8, E = 4;
+    int t0 = blockIdx.y * T, e0 = (blockIdx.x * 4 + threadIdx.x / 32) * E, lane = threadIdx.x % 32;
+    float acc[T][E] = {};
+#pragma unroll 1
+    for (int i = lane; i < H / 4; i += 32) {
+        float4 a[E];
+#pragma unroll
+        for (int e = 0; e < E; e++) a[e] = ((const float4*)w)[(e0 + e) * (H / 4) + i];
+#pragma unroll
+        for (int t = 0; t < T; t++) {
+            float4 b = ((const float4*)x)[min(t0 + t, n - 1) * (H / 4) + i];
+#pragma unroll
+            for (int e = 0; e < E; e++)
+                acc[t][e] += a[e].x * b.x + a[e].y * b.y + a[e].z * b.z + a[e].w * b.w;
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < T; t++) {
+#pragma unroll
+        for (int e = 0; e < E; e++) {
+            float s = warp_sum(acc[t][e]);
+            if (lane == 0 && t0 + t < n) l[(t0 + t) * NE + e0 + e] = s;
+        }
+    }
+}
+
 // The softmax of a token's router logits, its TOPK most probable experts (ties: the lower index) and their
 // probabilities renormalized to sum 1: idx, wt [n][TOPK]. One block of NE threads per token.
 extern "C" __global__ void __launch_bounds__(NE) topk(const float* l, int* idx, float* wt) {
@@ -843,7 +873,8 @@ __device__ __forceinline__ float q4k_lane_dot(const uint4 (&q)[2], const uint8_t
 #define DEC_UNITS 16
 extern "C" __global__ void __launch_bounds__(256) moe_dec_up(const uint8_t* wg, const uint8_t* wu, const float* x,
                                                              const int* idx, const float* wsg, float* sg, float* act) {
-    __shared__ float xt[64][32];
+    // Odd pitches avoid bank conflicts when the block transposes a row.
+    __shared__ float xt[64][33];
     __shared__ float sh[32];
     int pair = blockIdx.y, t = pair / TOPK, e = idx[pair];
     int warp = threadIdx.x / 32, lane = threadIdx.x % 32, part = lane % 4;
@@ -869,7 +900,7 @@ extern "C" __global__ void __launch_bounds__(256) moe_dec_up(const uint8_t* wg, 
         uint4 q[2];
         q[0] = __ldg((const uint4*)(sb + 16 + 32 * part));
         q[1] = __ldg((const uint4*)(sb + 32 + 32 * part));
-        r[j] = q4k_lane_dot(q, sb, part, &xt[0][lane], &xt[32][lane], 32, sl, shh);
+        r[j] = q4k_lane_dot(q, sb, part, &xt[0][lane], &xt[32][lane], 33, sl, shh);
     }
 #pragma unroll
     for (int j = 0; j < 4; j++) r[j] = warp_sum(r[j]);
@@ -885,7 +916,7 @@ extern "C" __global__ void __launch_bounds__(256) moe_dec_up(const uint8_t* wg, 
 extern "C" __global__ void __launch_bounds__(128) moe_dec_down(const uint8_t* wd, const float* act, const int* idx,
                                                                const float* wt, const float* sg, const float* sh_out,
                                                                float* out) {
-    __shared__ float at[TOPK][64][8];
+    __shared__ float at[TOPK][64][9];
     __shared__ float sums[TOPK][8][2];
     int t = blockIdx.y, warp = threadIdx.x / 32, lane = threadIdx.x % 32, part = lane % 4, col = lane % 8;
     for (int c = threadIdx.x; c < TOPK * FF; c += 128) {
@@ -910,7 +941,7 @@ extern "C" __global__ void __launch_bounds__(128) moe_dec_down(const uint8_t* wd
         uint4 q[2];
         q[0] = __ldg((const uint4*)(sb + 16 + 32 * part));
         q[1] = __ldg((const uint4*)(sb + 32 + 32 * part));
-        float d = q4k_lane_dot(q, sb, part, &at[k][0][col], &at[k][32][col], 8, sums[k][col][0], sums[k][col][1]);
+        float d = q4k_lane_dot(q, sb, part, &at[k][0][col], &at[k][32][col], 9, sums[k][col][0], sums[k][col][1]);
         acc += wt[t * TOPK + k] * d;
     }
     acc += __shfl_xor_sync(0xffffffff, acc, 1);
