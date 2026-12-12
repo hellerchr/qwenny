@@ -13,6 +13,7 @@
 mod attn;
 mod deltanet;
 mod dflash;
+mod gsq;
 
 use super::core::{self, Graphs, MAX_OUT, MAX_TOK, SPEC_TOK, Step, cfg};
 use crate::cuda::vmm::{HostMapped, Pool};
@@ -91,9 +92,27 @@ enum A {
     I(i32),
 }
 
+fn iq_kernels(t: Ty) -> Option<(&'static str, &'static str)> {
+    match t {
+        Ty::IQ3_S => Some(("up_IQ3_S", "down_IQ3_S")),
+        Ty::IQ3_XXS => Some(("up_IQ3_XXS", "down_IQ3_XXS")),
+        Ty::IQ2_S => Some(("up_IQ2_S", "down_IQ2_S")),
+        Ty::IQ2_XS => Some(("up_IQ2_XS", "down_IQ2_XS")),
+        Ty::IQ2_XXS => Some(("up_IQ2_XXS", "down_IQ2_XXS")),
+        Ty::IQ1_M => Some(("up_IQ1_M", "down_IQ1_M")),
+        _ => None,
+    }
+}
+
 const KERNELS: &[&str] = &[
+    "up_IQ3_S", "down_IQ3_S", "pack_iq3", "grp_up_iq3", "grp_down_iq3",
+    "up_IQ3_XXS", "down_IQ3_XXS",
+    "up_IQ2_S", "down_IQ2_S",
+    "up_IQ2_XS", "down_IQ2_XS",
+    "up_IQ2_XXS", "down_IQ2_XXS",
+    "up_IQ1_M", "down_IQ1_M",
     "tc_pack", "tc_r1_k4", "tc_r1_k8", "tc_r1_k16", "tc_r1_k32", "tc_r1_k4_t2", "tc_r1_k8_t2", "tc_r1_k16_t2",
-    "tcg_pack", "tcg_mm", "tcg_mm_q8", "tcg2_q8", "embed", "moe_dec_up", "moe_dec_down", "hc_norm", "hc_lo", "hc_mix", "ple_gate", "ple_conv",
+    "tcg_pack", "tcg_mm", "tcg_mm_q8", "tcg2_q8", "embed", "embed_bf", "moe_dec_up", "moe_dec_down", "hc_norm", "hc_lo", "hc_mix", "ple_gate", "ple_conv",
     "ple_keep", "router", "router_tile", "topk", "moe_plan", "grp_pack", "grp_up_q4k", "grp_down_q4k", "swiglu", "moe_sum",
     "gather_rows", "logit_keys", "mtp_in", "bcast_add",
     "df_copy", "df_gather", "df_norm", "df_conv", "df_ctx_kv", "df_qk", "df_attn", "df_swiglu", "df_topk", "df_select",
@@ -164,6 +183,7 @@ struct W<'a> {
     g: &'a Gguf,
     s: &'a Arc<CudaStream>,
     pack: &'a CudaFunction,
+    pack_iq3: &'a CudaFunction,
 }
 
 fn bf16_bits(f: f32) -> u16 {
@@ -193,12 +213,12 @@ impl W<'_> {
     fn tc(&self, names: &[String], cols: usize) -> Result<Tc> {
         let parts = names.iter().map(|n| self.g.get(n).with_context(|| n.clone())).collect::<Result<Vec<_>>>()?;
         let mut rows = 0;
-        for ((t, d, _), n) in parts.iter().zip(names) {
+        for ((_, d, _), n) in parts.iter().zip(names) {
             ensure!(d.len() == 2 && d[0] == cols, "{n}: dims {d:?}, expected {cols} columns");
-            ensure!(*t == parts[0].0, "{n}: {t:?} stacked with {:?}", parts[0].0);
+
             rows += d[1];
         }
-        if parts[0].0 == Ty::Q8_0 {
+        if parts.iter().all(|p| p.0 == Ty::Q8_0) {
             if parts.len() == 1 {
                 return Tc::q8(self.s, parts[0].2, rows, cols);
             }
@@ -206,8 +226,11 @@ impl W<'_> {
             return Tc::q8(self.s, &data, rows, cols);
         }
         let mut v = Vec::with_capacity(rows * cols);
-        for (n, (_, d, _)) in names.iter().zip(&parts) {
-            v.extend(self.floats(n, d[0] * d[1])?.into_iter().map(bf16_bits));
+        for (n, (t, d, data)) in names.iter().zip(&parts) {
+            match t {
+                Ty::BF16 | Ty::F16 | Ty::F32 => v.extend(self.floats(n, d[0] * d[1])?.into_iter().map(bf16_bits)),
+                _ => gsq::dense(*t, data, &mut v).with_context(|| n.clone())?,
+            }
         }
         Tc::pack(self.s, self.pack, &v, rows, cols)
     }
@@ -233,9 +256,21 @@ impl W<'_> {
         let (t, d, data) = self.g.get(name)?;
         ensure!(d == [cols, rows, NE], "{name}: dims {d:?}, expected [{cols}, {rows}, {NE}]");
         match t {
-            Ty::Q4_K => Ok(self.s.clone_htod(data)?),
+            Ty::IQ3_S => {
+                let blocks = NE * rows * cols / 256;
+                ensure!(blocks.is_multiple_of(8) && data.len() == blocks * 110, "{name}: invalid IQ3_S shape");
+                let raw = self.s.clone_htod(data)?;
+                let p = self.s.alloc_zeros::<u8>(blocks * Q4K)?;
+                let (src, dst) = (P::of(self.s, &raw), P::of(self.s, &p));
+                let mut launch = self.s.launch_builder(self.pack_iq3);
+                launch.arg(&src.0).arg(&dst.0);
+                unsafe { launch.launch(cfg((blocks / 8, 1, 1), 256)) }?;
+                self.s.synchronize()?;
+                Ok(p)
+            }
+            Ty::Q4_K | Ty::IQ3_XXS | Ty::IQ2_S | Ty::IQ2_XS | Ty::IQ2_XXS | Ty::IQ1_M => Ok(self.s.clone_htod(data)?),
             Ty::Q8_0 => Ok(self.s.clone_htod(&q8_to_q4k(data, NE * rows, cols))?),
-            _ => bail!("{name}: {t:?} experts (Q4_K or Q8_0 here)"),
+            _ => bail!("{name}: {t:?} experts"),
         }
     }
 }
@@ -349,7 +384,9 @@ struct Layer {
     out_proj: Tc,
     /// f32 [NE][H]
     router: CudaSlice<f32>,
-    /// Q4_K: gate, up [NE][FF][H]; down [NE][H][FF]
+    // Kernel names for raw IQ rows. None selects the Q4_K path.
+    iq: Option<(&'static str, &'static str)>,
+    /// Q4_K or IQ: gate, up [NE][FF][H]; down [NE][H][FF]
     gate: CudaSlice<u8>,
     up: CudaSlice<u8>,
     down: CudaSlice<u8>,
@@ -413,7 +450,17 @@ impl Layer {
             }),
             false => None,
         };
+        let gate_ty = w.g.get(&n("ffn_gate_exps.weight"))?.0;
+        let up_ty = w.g.get(&n("ffn_up_exps.weight"))?.0;
+        let down_ty = w.g.get(&n("ffn_down_exps.weight"))?.0;
+        ensure!(gate_ty == up_ty, "layer {i}: different gate and up formats");
+        let iq = match (iq_kernels(gate_ty), iq_kernels(down_ty)) {
+            (None, None) => None,
+            (Some((up, _)), Some((_, down))) => Some((up, down)),
+            _ => bail!("layer {i}: incompatible experts {gate_ty:?}/{down_ty:?}"),
+        };
         Ok(Layer {
+            iq,
             mixer,
             hc_attn: hc("attn")?,
             hc_ffn: hc("ffn")?,
@@ -558,6 +605,7 @@ pub struct Model {
     layers: Vec<Layer>,
     /// token_embd (Q8_0 rows) in host memory mapped for the device
     embed: HostMapped,
+    embed_kernel: &'static str,
     head: Hc,
     output: Tc,
     mtp: Option<Mtp>,
@@ -601,7 +649,10 @@ impl Model {
         };
         ensure!(arch == "qwen4exp", "{}: a {arch} GGUF, expected qwen4exp", main.display());
         for (key, want) in [
-            ("block_count", LAYERS),
+            ("block_count", LAYERS + match g.meta.get("qwen4exp.nextn_predict_layers") {
+                Some(crate::gguf::Value::Int(1)) => 1, // embedded MTP, not part of the target
+                _ => 0,
+            }),
             ("embedding_length", H),
             ("attention.head_count", NH),
             ("attention.head_count_kv", NKV),
@@ -640,20 +691,21 @@ impl Model {
         let mk = MixKernels { attn: attn::Kernels::load(&m)?, delta: deltanet::Kernels::load(&m)? };
         let pool = Pool::new(&s)?;
         if std::env::var_os("QWENNY_MEM").is_some() { s.synchronize()?; eprintln!("qwen4: {} MiB of device memory free ({})", cudarc::driver::result::mem_get_info()?.0 >> 20, "before the weights"); }
-        let w = W { g: &g, s: &s, pack: &k["tc_pack"] };
+        let w = W { g: &g, s: &s, pack: &k["tc_pack"], pack_iq3: &k["pack_iq3"] };
         let t0 = std::time::Instant::now();
         let layers = (0..LAYERS)
             .map(|i| Layer::load(&w, &pool, i, slots, max_ctx).with_context(|| format!("layer {i}")))
             .collect::<Result<Vec<_>>>()?;
         ensure!(layers[PLE_LAYER].ple.is_some(), "no PLE weights in layer {PLE_LAYER}");
         let (t, d, data) = g.get("token_embd.weight")?;
-        ensure!(t == Ty::Q8_0 && d == [H, VOCAB], "token_embd: {t:?} {d:?}");
+        ensure!(matches!(t, Ty::Q8_0 | Ty::BF16) && d == [H, VOCAB], "token_embd: {t:?} {d:?}");
+        let embed_kernel = if t == Ty::BF16 { "embed_bf" } else { "embed" };
         let embed = HostMapped::new(&s, data)?;
         let head = Hc::load(&w, "output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight")?;
         let output = w.tc1("output.weight", H)?;
         ensure!(output.rows == VOCAB, "output: {} rows", output.rows);
         let (t, d, _) = g.get("per_layer_token_embd.weight")?;
-        ensure!(t == Ty::IQ4_NL && d.len() == 2 && d[0] == PLE_DIM, "per_layer_token_embd: {t:?} {d:?}");
+        ensure!(matches!(t, Ty::IQ4_NL | Ty::Q8_0) && d.len() == 2 && d[0] == PLE_DIM, "per_layer_token_embd: {t:?} {d:?}");
         let (ple_rows, end) = (d[1] as u64, hash.offs.iter().zip(&hash.vocab).map(|(o, v)| o + v).max().unwrap());
         ensure!(end <= ple_rows, "PLE rows up to {end} of a table of {ple_rows}");
         // the table is read a few rows a token: no read-ahead
@@ -665,7 +717,7 @@ impl Model {
         let mtp = match &mtp_file {
             Some(f) if !use_df => {
                 let mg = Gguf::open(f)?;
-                let mw = W { g: &mg, s: &s, pack: &k["tc_pack"] };
+                let mw = W { g: &mg, s: &s, pack: &k["tc_pack"], pack_iq3: &k["pack_iq3"] };
                 let i = LAYERS;
                 let n = |x: &str| format!("blk.{i}.{x}");
                 Some(Mtp {
@@ -743,6 +795,7 @@ impl Model {
             b,
             layers,
             embed,
+            embed_kernel,
             head,
             output,
             mtp,
@@ -903,15 +956,17 @@ impl Model {
             self.go("router", (NE / 2, n, 1), 64, &args[..3])?;
         }
         self.go("topk", (n, 1, 1), NE, &[A::P(self.p(&b.rl)), pp(&b.idx), A::P(self.p(&b.wt))])?;
-        if n <= dec_moe_max() {
+        let grouped_iq3 = matches!(l.iq, Some(("up_IQ3_S", "down_IQ3_S")));
+        if (l.iq.is_some() && !grouped_iq3) || n <= dec_moe_max() {
+            let (up, down) = l.iq.unwrap_or(("moe_dec_up", "moe_dec_down"));
             // small steps: each pair its expert's rows, the sum and the shared expert in the down kernel
             let (sg, act) = (A::P(self.p(&b.sg)), A::P(self.p(&b.act)));
-            self.go("moe_dec_up", (FF / 16, n * TOPK, 1), 256, &[A::P(self.p(&l.gate)), A::P(self.p(&l.up)), A::P(x), pp(&b.idx), A::P(self.p(&l.sh_gate)), sg, act])?;
+            self.go(up, (FF / 16, n * TOPK, 1), 256, &[A::P(self.p(&l.gate)), A::P(self.p(&l.up)), A::P(x), pp(&b.idx), A::P(self.p(&l.sh_gate)), sg, act])?;
             self.mm(x, &l.sh_gu, self.p(&b.gu), n, 2 * FF, H, false)?;
             self.go("swiglu", ((n * FF).div_ceil(256).min(1024), 1, 1), 256, &[A::P(self.p(&b.gu)), A::P(self.p(&b.sa)), A::I(ni)])?;
             self.mm(self.p(&b.sa), &l.sh_down, self.p(&b.sh), n, H, FF, false)?;
             let (sg, act) = (A::P(self.p(&b.sg)), A::P(self.p(&b.act)));
-            return self.go("moe_dec_down", (H / 16, n, 1), 128, &[A::P(self.p(&l.down)), act, pp(&b.idx), A::P(self.p(&b.wt)), sg, A::P(self.p(&b.sh)), A::P(self.p(&b.out))]);
+            return self.go(down, (H / 16, n, 1), 128, &[A::P(self.p(&l.down)), act, pp(&b.idx), A::P(self.p(&b.wt)), sg, A::P(self.p(&b.sh)), A::P(self.p(&b.out))]);
         }
         self.go("moe_plan", (1, 1, 1), 1024, &[pp(&b.idx), A::I(ni), pp(&b.slot), pp(&b.pair), pp(&b.iexp), pp(&b.it0), pp(&b.itn), pp(&b.ni)])?;
         let (mt, mi) = (max_tiles(n), max_items(n));
@@ -921,12 +976,12 @@ impl Model {
         let mut a = vec![A::P(self.p(&l.gate)), A::P(self.p(&l.up)), xp];
         a.extend(items);
         a.push(A::P(self.p(&b.act)));
-        self.go("grp_up_q4k", (FF / 64, mi, 1), 128, &a)?;
+        self.go(if grouped_iq3 { "grp_up_iq3" } else { "grp_up_q4k" }, (FF / 64, mi, 1), 128, &a)?;
         self.go("grp_pack", (mt, 1, 1), 256, &[A::P(self.p(&b.act)), A::I(FF as i32), A::I(1), pp(&b.pair), pp(&b.ni), xp])?;
         let mut a = vec![A::P(self.p(&l.down)), xp];
         a.extend(items);
         a.push(A::P(self.p(&b.ey)));
-        self.go("grp_down_q4k", (H / 64, mi, 1), 128, &a)?;
+        self.go(if grouped_iq3 { "grp_down_iq3" } else { "grp_down_q4k" }, (H / 64, mi, 1), 128, &a)?;
         // the shared expert
         self.mm(x, &l.sh_gu, self.p(&b.gu), n, 2 * FF, H, false)?;
         self.go("swiglu", ((n * FF).div_ceil(256).min(1024), 1, 1), 256, &[A::P(self.p(&b.gu)), A::P(self.p(&b.sa)), A::I(ni)])?;
@@ -1004,7 +1059,7 @@ impl Model {
         let (st, b) = (&self.st, &self.b);
         st.mark_seen(&self.s)?;
         let n = st.n;
-        self.go("embed", (n, 1, 1), 256, &[A::P(P(self.embed.ptr())), A::P(self.p(&st.ids)), A::P(self.p(&b.res)), A::I(HC as i32)])?;
+        self.go(self.embed_kernel, (n, 1, 1), 256, &[A::P(P(self.embed.ptr())), A::P(self.p(&st.ids)), A::P(self.p(&b.res)), A::I(HC as i32)])?;
         for (i, l) in self.layers.iter().enumerate() {
             let tap = self.df.as_ref().and_then(|d| d.tap(&self.s, i));
             if self.dump {
@@ -1042,7 +1097,7 @@ impl Model {
         let (st, b) = (&self.st, &self.b);
         let n = st.n;
         // the tokens' embeddings (into `out`, scratch here), the eh_proj inputs (x, xn), the streams from eh_proj
-        self.go("embed", (n, 1, 1), 256, &[A::P(P(self.embed.ptr())), A::P(self.p(&st.ids)), A::P(self.p(&b.out)), A::I(1)])?;
+        self.go(self.embed_kernel, (n, 1, 1), 256, &[A::P(P(self.embed.ptr())), A::P(self.p(&st.ids)), A::P(self.p(&b.out)), A::I(1)])?;
         self.go(
             "mtp_in",
             (n, 1, 1),
@@ -1116,8 +1171,9 @@ impl Model {
                 self.hash.rows(c)
             })
             .collect();
-        let (_, _, table) = self.g.get("per_layer_token_embd.weight")?;
-        let rb = PLE_DIM / 32 * 18;
+        let (ty, _, table) = self.g.get("per_layer_token_embd.weight")?;
+        let bs = ty.block().1;
+        let rb = PLE_DIM / 32 * bs;
         // the rows' pages read ahead all at once: a row not in the page cache costs a disk read (the table is larger
         // than the host's memory), and one after the other they would add up
         if rows.len() < 64 {
@@ -1134,8 +1190,12 @@ impl Model {
             for (r, o) in rows.iter().zip(out.chunks_mut(H)) {
                 for (h, &row) in r.iter().enumerate() {
                     let src = &table[row as usize * rb..(row as usize + 1) * rb];
-                    for (blk, dst) in src.chunks(18).zip(o[h * PLE_DIM..(h + 1) * PLE_DIM].chunks_mut(32)) {
+                    for (blk, dst) in src.chunks(bs).zip(o[h * PLE_DIM..(h + 1) * PLE_DIM].chunks_mut(32)) {
                         let d = half::f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+                        if ty == Ty::Q8_0 {
+                            for j in 0..32 { dst[j] = d * blk[2+j] as i8 as f32; }
+                            continue;
+                        }
                         for j in 0..16 {
                             dst[j] = d * IQ4NL_VALUES[(blk[2 + j] & 15) as usize] as f32;
                             dst[j + 16] = d * IQ4NL_VALUES[(blk[2 + j] >> 4) as usize] as f32;

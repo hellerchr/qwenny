@@ -99,9 +99,8 @@ impl Head {
             Err(_) => Vec::new(),
         };
         let Ok(vocab) = Adaptive::load(dir, VOCAB, &seed) else { return Ok(None) };
-        let out = output_rows(g)?;
         let n = vocab.ids().len();
-        let rows: Vec<u8> = vocab.ids().iter().flat_map(|&t| out[t as usize * QROW..(t as usize + 1) * QROW].iter().copied()).collect();
+        let rows = output_rows(g, vocab.ids())?;
         let mut p: CudaSlice<u8> = s.alloc_zeros(MAX_ROWS / 16 * TILE)?;
         s.memcpy_htod(&q8_pack(&rows, n, H)?, &mut p.slice_mut(0..n / 16 * TILE))?;
         let mut ids = s.alloc_zeros(MAX_ROWS)?;
@@ -113,10 +112,9 @@ impl Head {
     fn learn(&mut self, s: &Arc<CudaStream>, g: &Gguf, toks: &[u32]) -> Result<()> {
         let Head { tc, ids, vocab } = self;
         vocab.learn(toks, |rows, tiles| {
-            let out = output_rows(g)?;
             for &t in tiles {
                 let tile = &rows[16 * t..16 * t + 16];
-                let data: Vec<u8> = tile.iter().flat_map(|&t| out[t as usize * QROW..(t as usize + 1) * QROW].iter().copied()).collect();
+                let data = output_rows(g, tile)?;
                 s.memcpy_htod(&q8_pack(&data, 16, H)?, &mut tc.p.slice_mut(t * TILE..(t + 1) * TILE))?;
                 s.memcpy_htod(&tile.iter().map(|&t| t as i32).collect::<Vec<_>>(), &mut ids.slice_mut(16 * t..16 * t + 16))?;
             }
@@ -140,11 +138,25 @@ fn q8_rows(v: &[u16]) -> Vec<u8> {
     out
 }
 
-/// The output layer's Q8_0 rows
-fn output_rows(g: &Gguf) -> Result<&[u8]> {
+/// Only the speculative head uses Q8 copies; the target verifies with the full output matrix.
+fn output_rows(g: &Gguf, ids: &[u32]) -> Result<Vec<u8>> {
     let (t, d, data) = g.get("output.weight")?;
-    ensure!(t == Ty::Q8_0 && d == [H, VOCAB], "output: {t:?} {d:?} (the draft head takes Q8_0 rows)");
-    Ok(data)
+    ensure!(matches!(t, Ty::Q8_0 | Ty::Q6_K) && d == [H, VOCAB], "output: {t:?} {d:?}");
+    let rb = H / t.block().0 * t.block().1;
+    let mut out = Vec::with_capacity(ids.len() * QROW);
+    let mut bf = Vec::with_capacity(H);
+    for &id in ids {
+        ensure!((id as usize) < VOCAB, "bad draft id {id}");
+        let row = &data[id as usize * rb..(id as usize + 1) * rb];
+        if t == Ty::Q8_0 {
+            out.extend_from_slice(row);
+        } else {
+            bf.clear();
+            super::gsq::dense(t, row, &mut bf)?;
+            out.extend(q8_rows(&bf));
+        }
+    }
+    Ok(out)
 }
 
 struct DLayer {
@@ -462,7 +474,7 @@ impl DFlash {
         put(s, &(0..nb).flat_map(|b| (1..BLOCK).map(move |j| (b * BLOCK + j) as i32)).collect::<Vec<_>>(), &self.hrow)?;
         let (x, res, xn, xc, coef) = (p(&self.x), p(&self.res), p(&self.xn), p(&self.xc), p(&self.coef));
         let (q, kk, v, att, ob) = (p(&self.q), p(&self.k), p(&self.v), p(&self.att), p(&self.ob));
-        m.go("embed", (rows, 1, 1), 256, &[A::P(P(m.embed.ptr())), A::P(pi(&self.ids)), A::P(x), A::I(1)])?;
+        m.go(m.embed_kernel, (rows, 1, 1), 256, &[A::P(P(m.embed.ptr())), A::P(pi(&self.ids)), A::P(x), A::I(1)])?;
         if let Some(c) = call {
             self.write(s, &format!("c{c}_x0"), &self.x, rows * H)?;
         }

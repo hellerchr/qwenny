@@ -393,7 +393,7 @@ __device__ __forceinline__ void q4k_sm(const uint8_t* s, int j, int& sc, int& m)
 // blocks of 256 staged in shared memory (cp.async, two stages); a lane dequantizes its A fragment's 8 values per k16
 // to f16. acc[j][4]: the C fragments of token tile j.
 #define GRP_W 4
-template <int K>
+template <int K, bool IQ3>
 __device__ __forceinline__ void grp_q4k_mm(const uint8_t* __restrict__ W, int rows_e, int e, const int* rows0,
                                            const uint2* __restrict__ xp, int t0, int tn, float (&acc)[GT8][4]) {
     constexpr int NSB = K / 256, NKT16 = K / 16;
@@ -427,8 +427,13 @@ __device__ __forceinline__ void grp_q4k_mm(const uint8_t* __restrict__ W, int ro
 #pragma unroll
         for (int jj = 0; jj < 8; jj++) {
             int sa, na, sbb, nb;
-            q4k_sm(ra + 4, jj, sa, na);
-            q4k_sm(rb + 4, jj, sbb, nb);
+            if (IQ3) {
+                sa = 2 * ra[2 + jj]; na = 15 * ra[2 + jj]; ma = da;
+                sbb = 2 * rb[2 + jj]; nb = 15 * rb[2 + jj]; mb = db;
+            } else {
+                q4k_sm(ra + 4, jj, sa, na);
+                q4k_sm(rb + 4, jj, sbb, nb);
+            }
             float A0 = da * sa, B0 = ma * na, A1 = db * sbb, B1 = mb * nb;
 #pragma unroll
             for (int h2 = 0; h2 < 2; h2++) {
@@ -457,7 +462,8 @@ __device__ __forceinline__ void grp_q4k_mm(const uint8_t* __restrict__ W, int ro
 
 // Gate and up of the experts with SwiGLU: block (64 units, item), warp w units u0 + 16 w (its gate rows, then its
 // up rows); act[slot][FF] = silu(gate) up. wg, wu: Q4_K rows [NE][FF][H]. grid (FF / 64, most items), 128 threads.
-extern "C" __global__ void __launch_bounds__(32 * GRP_W) grp_up_q4k(const uint8_t* wg, const uint8_t* wu,
+template<bool IQ3>
+__device__ __forceinline__ void grp_up_q4k_impl(const uint8_t* wg, const uint8_t* wu,
                                                                     const uint2* xp, const int* iexp, const int* it0,
                                                                     const int* itn, const int* ni, float* act) {
     int item = blockIdx.y;
@@ -468,8 +474,8 @@ extern "C" __global__ void __launch_bounds__(32 * GRP_W) grp_up_q4k(const uint8_
     if (threadIdx.x < GRP_W) rows0[threadIdx.x] = u0 + 16 * threadIdx.x;
     __syncthreads();
     float accg[GT8][4], accu[GT8][4];
-    grp_q4k_mm<H>(wg, FF, e, rows0, xp, t0, tn, accg);
-    grp_q4k_mm<H>(wu, FF, e, rows0, xp, t0, tn, accu);
+    grp_q4k_mm<H, IQ3>(wg, FF, e, rows0, xp, t0, tn, accg);
+    grp_q4k_mm<H, IQ3>(wu, FF, e, rows0, xp, t0, tn, accu);
 #pragma unroll
     for (int j = 0; j < GT8; j++) {
         if (j >= tn) break;
@@ -482,9 +488,23 @@ extern "C" __global__ void __launch_bounds__(32 * GRP_W) grp_up_q4k(const uint8_
     }
 }
 
+extern "C" __global__ void __launch_bounds__(32 * GRP_W) grp_up_q4k(const uint8_t* wg, const uint8_t* wu,
+                                                                    const uint2* xp, const int* iexp, const int* it0,
+                                                                    const int* itn, const int* ni, float* act) {
+    grp_up_q4k_impl<false>(wg, wu, xp, iexp, it0, itn, ni, act);
+}
+
+extern "C" __global__ void __launch_bounds__(32 * GRP_W) grp_up_iq3(const uint8_t* wg, const uint8_t* wu,
+                                                                    const uint2* xp, const int* iexp, const int* it0,
+                                                                    const int* itn, const int* ni, float* act) {
+    grp_up_q4k_impl<true>(wg, wu, xp, iexp, it0, itn, ni, act);
+}
+
+
 // The down products: y[slot][H] = W2[e] . act[slot] (Q4_K rows [NE][H][FF]): block (64 rows, item), warp w rows
 // r0 + 16 w. grid (H / 64, most items), 128 threads.
-extern "C" __global__ void __launch_bounds__(32 * GRP_W) grp_down_q4k(const uint8_t* wd, const uint2* xp,
+template<bool IQ3>
+__device__ __forceinline__ void grp_down_q4k_impl(const uint8_t* wd, const uint2* xp,
                                                                       const int* iexp, const int* it0,
                                                                       const int* itn, const int* ni, float* y) {
     int item = blockIdx.y;
@@ -495,7 +515,7 @@ extern "C" __global__ void __launch_bounds__(32 * GRP_W) grp_down_q4k(const uint
     if (threadIdx.x < GRP_W) rows0[threadIdx.x] = blockIdx.x * 64 + 16 * threadIdx.x;
     __syncthreads();
     float acc[GT8][4];
-    grp_q4k_mm<FF>(wd, H, e, rows0, xp, t0, tn, acc);
+    grp_q4k_mm<FF, IQ3>(wd, H, e, rows0, xp, t0, tn, acc);
 #pragma unroll
     for (int j = 0; j < GT8; j++) {
         if (j >= tn) break;
@@ -506,6 +526,19 @@ extern "C" __global__ void __launch_bounds__(32 * GRP_W) grp_down_q4k(const uint
         }
     }
 }
+
+extern "C" __global__ void __launch_bounds__(32 * GRP_W) grp_down_q4k(const uint8_t* wd, const uint2* xp,
+                                                                      const int* iexp, const int* it0,
+                                                                      const int* itn, const int* ni, float* y) {
+    grp_down_q4k_impl<false>(wd, xp, iexp, it0, itn, ni, y);
+}
+
+extern "C" __global__ void __launch_bounds__(32 * GRP_W) grp_down_iq3(const uint8_t* wd, const uint2* xp,
+                                                                      const int* iexp, const int* it0,
+                                                                      const int* itn, const int* ni, float* y) {
+    grp_down_q4k_impl<true>(wd, xp, iexp, it0, itn, ni, y);
+}
+
 
 // The shared expert's SwiGLU: gu [n][2 FF] (gate, then up) -> a [n][FF]
 extern "C" __global__ void swiglu(const float* gu, float* a, int n) {
@@ -847,6 +880,7 @@ extern "C" __global__ void __launch_bounds__(1024) qsa_select(const float* sc, c
 
 // One lane's part of a Q4_K row's dot: codes q (32 bytes), the superblock's header hdr (d, dmin, 12 scale bytes), its
 // sub-blocks j0 = 2 part, j0 + 1; xl, xh: the lane's inputs (stride `st` floats), sl, shh: their sums.
+template<bool IQ3>
 __device__ __forceinline__ float q4k_lane_dot(const uint4 (&q)[2], const uint8_t* hdr, int part, const float* xl,
                                               const float* xh, int st, float sl, float shh) {
     float dl = 0.f, dh = 0.f;
@@ -861,6 +895,10 @@ __device__ __forceinline__ float q4k_lane_dot(const uint4 (&q)[2], const uint8_t
             dh += (float)(byte >> 4) * xh[i * st];
         }
     }
+    if (IQ3) {
+        float d = __half2float(*(const __half*)hdr);
+        return d * (hdr[2 + 2 * part] * (2.f * dl - 15.f * sl) + hdr[3 + 2 * part] * (2.f * dh - 15.f * shh));
+    }
     int s0, m0, s1, m1;
     q4k_sm(hdr + 4, 2 * part, s0, m0);
     q4k_sm(hdr + 4, 2 * part + 1, s1, m1);
@@ -871,7 +909,8 @@ __device__ __forceinline__ float q4k_lane_dot(const uint4 (&q)[2], const uint8_t
 // Gate and up of each pair's expert, SwiGLU: act[pair][FF]; also (block 0 of a token's first pair) the shared
 // expert's gate sg[t] = sigmoid(x[t] . wsg). grid (FF / 16, n * TOPK), 256 threads: warp w units 16 bx + 2 w, + 1.
 #define DEC_UNITS 16
-extern "C" __global__ void __launch_bounds__(256) moe_dec_up(const uint8_t* wg, const uint8_t* wu, const float* x,
+template<bool IQ3>
+__device__ __forceinline__ void moe_dec_up_impl(const uint8_t* wg, const uint8_t* wu, const float* x,
                                                              const int* idx, const float* wsg, float* sg, float* act) {
     // Odd pitches avoid bank conflicts when the block transposes a row.
     __shared__ float xt[64][33];
@@ -900,7 +939,7 @@ extern "C" __global__ void __launch_bounds__(256) moe_dec_up(const uint8_t* wg, 
         uint4 q[2];
         q[0] = __ldg((const uint4*)(sb + 16 + 32 * part));
         q[1] = __ldg((const uint4*)(sb + 32 + 32 * part));
-        r[j] = q4k_lane_dot(q, sb, part, &xt[0][lane], &xt[32][lane], 33, sl, shh);
+        r[j] = q4k_lane_dot<IQ3>(q, sb, part, &xt[0][lane], &xt[32][lane], 33, sl, shh);
     }
 #pragma unroll
     for (int j = 0; j < 4; j++) r[j] = warp_sum(r[j]);
@@ -910,10 +949,22 @@ extern "C" __global__ void __launch_bounds__(256) moe_dec_up(const uint8_t* wg, 
     }
 }
 
+extern "C" __global__ void __launch_bounds__(256) moe_dec_up(const uint8_t* wg, const uint8_t* wu, const float* x,
+                                                             const int* idx, const float* wsg, float* sg, float* act) {
+    moe_dec_up_impl<false>(wg, wu, x, idx, wsg, sg, act);
+}
+
+extern "C" __global__ void __launch_bounds__(256) up_IQ3_S(const uint8_t* wg, const uint8_t* wu, const float* x,
+                                                             const int* idx, const float* wsg, float* sg, float* act) {
+    moe_dec_up_impl<true>(wg, wu, x, idx, wsg, sg, act);
+}
+
+
 // Down of each pair's expert, weighted, plus the gated shared expert: out[t][row] = sum_k wt[t][k] (W2[e_k] .
 // act[t k]) + sg[t] sh[t][row]. grid (H / 16, n), 128 threads: warp w rows 16 bx + 4 w .. + 3, lane (row r, sb, part)
 // = (lane / 8, lane / 4 % 2, lane % 4).
-extern "C" __global__ void __launch_bounds__(128) moe_dec_down(const uint8_t* wd, const float* act, const int* idx,
+template<bool IQ3>
+__device__ __forceinline__ void moe_dec_down_impl(const uint8_t* wd, const float* act, const int* idx,
                                                                const float* wt, const float* sg, const float* sh_out,
                                                                float* out) {
     __shared__ float at[TOPK][64][9];
@@ -941,7 +992,7 @@ extern "C" __global__ void __launch_bounds__(128) moe_dec_down(const uint8_t* wd
         uint4 q[2];
         q[0] = __ldg((const uint4*)(sb + 16 + 32 * part));
         q[1] = __ldg((const uint4*)(sb + 32 + 32 * part));
-        float d = q4k_lane_dot(q, sb, part, &at[k][0][col], &at[k][32][col], 9, sums[k][col][0], sums[k][col][1]);
+        float d = q4k_lane_dot<IQ3>(q, sb, part, &at[k][0][col], &at[k][32][col], 9, sums[k][col][0], sums[k][col][1]);
         acc += wt[t * TOPK + k] * d;
     }
     acc += __shfl_xor_sync(0xffffffff, acc, 1);
@@ -950,4 +1001,19 @@ extern "C" __global__ void __launch_bounds__(128) moe_dec_down(const uint8_t* wd
     if (lane % 8 == 0) out[(size_t)t * H + row] = acc + sg[t] * sh_out[(size_t)t * H + row];
 }
 
+extern "C" __global__ void __launch_bounds__(128) moe_dec_down(const uint8_t* wd, const float* act, const int* idx,
+                                                               const float* wt, const float* sg, const float* sh_out,
+                                                               float* out) {
+    moe_dec_down_impl<false>(wd, act, idx, wt, sg, sh_out, out);
+}
+
+extern "C" __global__ void __launch_bounds__(128) down_IQ3_S(const uint8_t* wd, const float* act, const int* idx,
+                                                               const float* wt, const float* sg, const float* sh_out,
+                                                               float* out) {
+    moe_dec_down_impl<true>(wd, act, idx, wt, sg, sh_out, out);
+}
+
+
 #include "qwen4_dflash.cuh"
+
+#include "qwen4_iq.cuh"

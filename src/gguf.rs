@@ -23,6 +23,15 @@ pub enum Ty {
     /// 144 bytes a block of 256: f16 d, f16 dmin, 12 bytes of 6-bit scales and mins of the 8 sub-blocks, 128 bytes of
     /// 4-bit codes (kernels/qwen4.cu)
     Q4_K,
+    Q5_K,
+    Q6_K,
+    IQ2_XXS,
+    IQ2_XS,
+    IQ3_XXS,
+    IQ3_S,
+    IQ2_S,
+    IQ4_XS,
+    IQ1_M,
     /// 18 bytes a block of 32: an f16 scale, 16 bytes of 4-bit indices into IQ4NL_VALUES (byte j: value j in the
     /// low nibble, value j + 16 in the high one)
     IQ4_NL,
@@ -38,6 +47,15 @@ impl Ty {
             1 => Ty::F16,
             8 => Ty::Q8_0,
             12 => Ty::Q4_K,
+            13 => Ty::Q5_K,
+            14 => Ty::Q6_K,
+            16 => Ty::IQ2_XXS,
+            17 => Ty::IQ2_XS,
+            18 => Ty::IQ3_XXS,
+            21 => Ty::IQ3_S,
+            22 => Ty::IQ2_S,
+            23 => Ty::IQ4_XS,
+            29 => Ty::IQ1_M,
             20 => Ty::IQ4_NL,
             30 => Ty::BF16,
             40 => Ty::NVFP4,
@@ -53,6 +71,15 @@ impl Ty {
             Ty::Q8_0 => (32, 34),
             Ty::NVFP4 => (64, 36),
             Ty::Q4_K => (256, 144),
+            Ty::Q5_K => (256, 176),
+            Ty::Q6_K => (256, 210),
+            Ty::IQ2_XXS => (256, 66),
+            Ty::IQ2_XS => (256, 74),
+            Ty::IQ3_XXS => (256, 98),
+            Ty::IQ3_S => (256, 110),
+            Ty::IQ2_S => (256, 82),
+            Ty::IQ4_XS => (256, 136),
+            Ty::IQ1_M => (256, 56),
             Ty::IQ4_NL => (32, 18),
         }
     }

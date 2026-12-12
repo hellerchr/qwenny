@@ -11,6 +11,31 @@ built for running the 27B model with a 250k-token context on one 24 GB GPU.
 - One binary: `serve` (API and web page), `train` (LoRA), `merge`, `bench`, `abliterate` (a LoRA that removes
   refusals), `password` and the checks.
 
+## Qwen4-35B-A3B GSQ-RCO (CUDA, qwen4 branch)
+
+Use the two [ISTA-DASLab GSQ-RCO IQ3_XXS GGUF shards](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF)
+with their original names in a dedicated directory alongside the Qwen4-35B-A3B config and tokenizer files.
+The second shard contains the Q8_0 n-gram table. Keep it on fast local storage: Qwenny memory maps it and reads
+the rows it needs on the host. Do not mix multiple main GGUFs in that directory.
+
+For speculative decoding put the matching Qwen4 DFlash 2 files `config.json`, `model.safetensors` and
+`draft_vocab_ids.json` in `dflash2/` under the same directory. DFlash uses a reduced Q8 draft head; verification
+uses the full target vocabulary. The embedded NextN prediction block isn't part of the 40-layer target and
+is not used as a drafter. No llama.cpp runtime or offline conversion is required.
+
+```bash
+cargo build --release
+# Example for a 24 GiB RTX 3090; both slots share the available KV cache.
+target/release/qwenny serve --model=/path/to/gsq --name=qwen4-35b-a3b --slots=2 --ctx=188416
+# Separate terminal: 9 prompts, 384 generated tokens each, decode only.
+python3 tools/decode_bench.py http://127.0.0.1:18023 '{}' 384
+```
+
+The mixed dense matrices (including the Q6_K output) expand to BF16 tiles at load; all-Q8_0 matrices stay Q8.
+IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S and IQ3_XXS expert rows are decoded from their original blocks in CUDA. IQ3_S
+uses the same 16 signed odd values in an aligned nibble layout, retaining its exact scales. Its storage is
+larger on the GPU than on disk. The IQ codebooks are from GGML (see `kernels/ggml-LICENSE`).
+
 ## Quick start
 
 Needs an NVIDIA GPU with compute capability 8.6 or newer (24 GB for the 27B), the CUDA toolkit (`nvcc`) and a Rust
